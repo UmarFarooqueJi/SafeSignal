@@ -8,7 +8,15 @@
     "dev": "nodemon src/server.js",
     "test": "node test/test.js"
   },
-  "keywords": ["hackindia", "auth", "jwt", "bcrypt", "openai", "rag", "security"],
+  "keywords": [
+    "hackindia",
+    "auth",
+    "jwt",
+    "bcrypt",
+    "openai",
+    "rag",
+    "security"
+  ],
   "author": "Umar Farooque <umarfarooqueji@gmail.com>",
   "license": "MIT",
   "dependencies": {
@@ -17,6 +25,10 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
-    "openai": "^4.52.0"
+    "openai": "^4.52.0",
+    "langchain": "^0.2.0",
+    "chromadb": "^1.8.1",
+    "langgraph": "^0.2.0",
+    "crewai": "^0.1.0"
   }
 }

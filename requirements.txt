@@ -1,0 +1,4 @@
+langchain>=0.2.0
+chromadb>=0.4.0
+langgraph>=0.0.10
+crewai>=0.28.0
