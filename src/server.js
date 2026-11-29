@@ -11,6 +11,18 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+// Recruiter-ready root status endpoint
+app.get('/', (req, res) => {
+  res.status(200).json({
+    status: 'online',
+    service: 'SafeSignal Recruiter-Ready API',
+    owner: 'Umar Farooque',
+    version: '1.0.0',
+    documentation: '/api/docs'
+  });
+});
+
+
 const JWT_SECRET = process.env.JWT_SECRET || 'hackindia-secure-jwt-secret-key-2026';
 const users = []; // In-memory demo store
 
