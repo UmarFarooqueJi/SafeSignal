@@ -60,9 +60,11 @@ class SmsReceiver : BroadcastReceiver() {
                 
                 // ── Save to SharedPreferences for Flutter to read ──────────
                 saveSmsToInbox(context, sender, body, analysis)
-                
-                // ── Show notification & overlay only on suspicious messages ───
-                if (analysis.isSuspicious) {
+
+                // ── Show notification & overlay only on suspicious messages when enabled ───
+                val flutterPrefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val alertsEnabled = flutterPrefs.getBoolean("flutter.notifications_enabled", true)
+                if (analysis.isSuspicious && alertsEnabled) {
                     showScamNotification(context, sender, body, analysis)
                     showPremiumOverlay(context, sender, analysis)
                 }

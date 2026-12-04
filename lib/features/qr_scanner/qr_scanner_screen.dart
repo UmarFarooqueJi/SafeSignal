@@ -6,6 +6,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/services/llm_orchestrator.dart';
 import '../../core/services/upi_intent_guard_service.dart';
+import '../../core/services/url_intelligence_engine.dart';
+import '../../core/services/crowd_intel_service.dart';
 
 class QrScannerScreen extends StatefulWidget {
   const QrScannerScreen({super.key});
@@ -147,7 +149,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
         );
       }
     }
-    // 2. Offline Deep Dissection: Web URL
+    // 2. Full Multi-Engine URL Intelligence: Redirects, DNS Security, Punycode, CrowdIntel
     else if (lower.startsWith('http://') || lower.startsWith('https://')) {
       _dataType = 'Web URL / Link';
       final uri = Uri.tryParse(data);
@@ -156,71 +158,88 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
         _dissectedFields['Domain'] = host;
         _dissectedFields['Protocol'] = uri.scheme.toUpperCase();
 
-        if (uri.scheme == 'http') {
-          _riskScore += 40;
+        await CrowdIntelService().init();
+        final crowdMatch = await CrowdIntelService().lookup(data);
+        if (crowdMatch != null) {
+          _riskScore = (_riskScore + 65).clamp(0, 100);
           _threatAlerts.add(
-            '⚠️ INSECURE HTTP: Traffic is unencrypted. Susceptible to interception.',
+            '🚨 KNOWN THREAT SIGNATURE: Matched SafeSignal Offline Threat Intel (${crowdMatch.type}).',
           );
         }
 
-        if (lower.endsWith('.apk') ||
-            lower.contains('.apk?') ||
-            lower.contains('/download')) {
-          _riskScore = 95;
-          _grade = 'E';
-          _threatAlerts.add(
-            '🚨 MALICIOUS APK DROPPER: Direct Android application package download link. High risk of spyware or banking trojan.',
+        try {
+          final urlResult = await UrlIntelligenceEngine.analyze(
+            data,
+            traceShorteners: true,
+            checkVirusTotal: false,
+            checkSecurityDns: true,
           );
-        }
-
-        final scamTlds = [
-          '.xyz',
-          '.top',
-          '.click',
-          '.tk',
-          '.ml',
-          '.ga',
-          '.cf',
-          '.work',
-          '.rest',
-          '.buzz',
-        ];
-        if (scamTlds.any((tld) => host.endsWith(tld))) {
-          _riskScore += 35;
-          _threatAlerts.add(
-            '⚠️ SUSPICIOUS TLD: Hosted on cheap, disposable top-level domain frequently utilized in phishing syndicates.',
-          );
-        }
-
-        final bankKeywords = [
-          'sbi',
-          'yono',
-          'hdfc',
-          'icici',
-          'pnb',
-          'paytm',
-          'kyc',
-          'pan',
-          'electricity',
-          'bill',
-        ];
-        if (bankKeywords.any((kw) => host.contains(kw)) &&
-            !host.endsWith('.com') &&
-            !host.endsWith('.co.in') &&
-            !host.endsWith('.in')) {
-          _riskScore += 45;
-          _threatAlerts.add(
-            '🚨 BANK TYPOSQUATTING: Impersonates financial or utility services on an unverified domain.',
-          );
+          _riskScore = urlResult.riskScore > _riskScore
+              ? urlResult.riskScore
+              : _riskScore;
+          if (urlResult.isVerifiedSafe) {
+            _dissectedFields['Trust Registry'] = 'Verified Official Domain';
+          }
+          if (urlResult.serverCountry.isNotEmpty) {
+            _dissectedFields['Server Location'] =
+                '${urlResult.serverCity.isNotEmpty ? "${urlResult.serverCity}, " : ""}${urlResult.serverCountry}';
+          }
+          for (final w in urlResult.warnings) {
+            if (!_threatAlerts.contains(w)) _threatAlerts.add(w);
+          }
+        } catch (_) {
+          if (uri.scheme == 'http') {
+            _riskScore += 40;
+            _threatAlerts.add(
+              '⚠️ INSECURE HTTP: Traffic is unencrypted. Susceptible to interception.',
+            );
+          }
+          if (lower.endsWith('.apk') || lower.contains('.apk?')) {
+            _riskScore = 95;
+            _threatAlerts.add(
+              '🚨 MALICIOUS APK DROPPER: Direct Android application package download link.',
+            );
+          }
         }
       }
     }
-    // 3. Wi-Fi QR Code
+    // 3. Wi-Fi QR Code Deep Security Audit (WIFI:T:WPA;S:SSID;P:pass;H:true;;)
     else if (lower.startsWith('wifi:')) {
       _dataType = 'Wi-Fi Network Configuration';
-      _riskScore = 15;
-      _grade = 'A';
-      _dissectedFields['Type'] = 'Wi-Fi Auto-Connect';
+      final body = data.substring(5);
+      final ssidMatch = RegExp(r'(?:^|;)S:([^;]*)').firstMatch(body);
+      final authMatch = RegExp(r'(?:^|;)T:([^;]*)', caseSensitive: false).firstMatch(body);
+      final hiddenMatch = RegExp(r'(?:^|;)H:([^;]*)', caseSensitive: false).firstMatch(body);
+
+      final ssid = ssidMatch?.group(1) ?? 'Unknown SSID';
+      final authType = (authMatch?.group(1) ?? 'nopass').toUpperCase();
+      final isHidden = hiddenMatch?.group(1)?.toLowerCase() == 'true';
+
+      _dissectedFields['SSID'] = ssid;
+      _dissectedFields['Encryption'] = authType;
+      if (isHidden) _dissectedFields['Hidden'] = 'Yes';
+
+      if (authType == 'NOPASS' || authType.isEmpty || authType == 'NONE') {
+        _riskScore = 75;
+        _threatAlerts.add(
+          '🚨 OPEN UNENCRYPTED WI-FI: Auto-connects with zero encryption. All unencrypted traffic can be sniffed (Evil Twin risk).',
+        );
+      } else if (authType == 'WEP') {
+        _riskScore = 80;
+        _threatAlerts.add(
+          '🚨 BROKEN WEP ENCRYPTION: Legacy WEP keys can be cracked in minutes. Avoid banking on this AP.',
+        );
+      } else if (authType.contains('WPA') || authType == 'SAE') {
+        _riskScore = 15;
+        _threatAlerts.add(
+          'ℹ️ Standard $authType encrypted Wi-Fi QR for "$ssid". Confirm the SSID matches the physical venue.',
+        );
+      } else {
+        _riskScore = 40;
+        _threatAlerts.add(
+          '⚠️ Unrecognized Wi-Fi security mode ($authType). Verify before connecting.',
+        );
+      }
     }
     // 4. Plain Text
     else {

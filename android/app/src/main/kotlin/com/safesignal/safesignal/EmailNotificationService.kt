@@ -34,6 +34,7 @@ class EmailNotificationService : NotificationListenerService() {
 
         // Email & messaging apps to monitor
         private val MONITORED_PACKAGES = setOf(
+            // Email clients
             "com.google.android.gm",                    // Gmail
             "com.microsoft.office.outlook",             // Outlook
             "com.yahoo.mobile.client.android.mail",     // Yahoo Mail
@@ -41,6 +42,14 @@ class EmailNotificationService : NotificationListenerService() {
             "me.proton.android.mail",                   // ProtonMail
             "com.zoho.mail",                            // Zoho Mail
             "com.android.email",                        // AOSP Email
+            // Messaging & APK-dropper vectors
+            "com.whatsapp",                             // WhatsApp
+            "com.whatsapp.w4b",                         // WhatsApp Business
+            "org.telegram.messenger",                   // Telegram
+            "org.telegram.plus",                        // Telegram Plus
+            "com.instagram.android",                    // Instagram DM
+            "com.google.android.apps.messaging",        // Google Messages
+            "com.samsung.android.messaging",            // Samsung Messages
         )
 
         // Packages to IGNORE (social, system noise)
@@ -72,71 +81,13 @@ class EmailNotificationService : NotificationListenerService() {
         val combined = "$title $text $bigText $subText"
         if (combined.isBlank()) return
 
+        val flutterPrefs = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+        if (!flutterPrefs.getBoolean("flutter.notifications_enabled", true)) return
+
         val analysis = analyzeContent(combined, pkg)
         if (analysis.isSuspicious) {
             showThreatNotification(pkg, title, text, analysis)
-        } else {
-            showSafeEmailNotification(pkg, title, text, analysis)
         }
-    }
-
-    private fun showSafeEmailNotification(
-        sourcePkg: String,
-        title: String,
-        preview: String,
-        analysis: ContentAnalysis
-    ) {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "SafeSignal Email Scam Shield",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = "Alerts when a suspicious email or notification is detected"
-            }
-            nm.createNotificationChannel(channel)
-        }
-
-        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-        val pendingIntent = PendingIntent.getActivity(
-            this, 0, launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val appName = when (sourcePkg) {
-            "com.google.android.gm" -> "Gmail"
-            "com.microsoft.office.outlook" -> "Outlook"
-            "com.yahoo.mobile.client.android.mail" -> "Yahoo Mail"
-            "com.samsung.android.email.provider" -> "Samsung Email"
-            "me.proton.android.mail" -> "ProtonMail"
-            else -> "Email"
-        }
-
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.presence_online)
-            .setContentTitle("🟢 Safe $appName — Secure")
-            .setContentText("SafeSignal: Verified safe and secure email.")
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .setBigContentTitle("🟢 SafeSignal: Verified $appName Secure")
-                    .bigText(
-                        "App: $appName\n" +
-                        "From: ${title.take(60)}\n" +
-                        "Preview: ${preview.take(150)}${if (preview.length > 150) "..." else ""}\n\n" +
-                        "✅ Verdict: SECURE & CLEAN\n" +
-                        "SafeSignal analyzed this email and found no phishing links, digital arrest notices, or lottery scam patterns."
-                    )
-                    .setSummaryText("SafeSignal Email Shield")
-            )
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setAutoCancel(true)
-            .setContentIntent(pendingIntent)
-            .setColor(android.graphics.Color.GREEN)
-            .build()
-
-        nm.notify(NOTIFICATION_ID_BASE + title.hashCode(), notification)
     }
 
     // ─── Analysis Result ──────────────────────────────────────────────────────
@@ -154,6 +105,28 @@ class EmailNotificationService : NotificationListenerService() {
         var score = 0
         var topReason = ""
         var category = ""
+
+        // ── APK DROPPER & REMOTE ACCESS SCAMS (score +55) ─────────────────
+        val dropperAndRat = mapOf(
+            ".apk" to Pair("APK Malware Dropper", "Direct Android APK installer lure detected"),
+            "rto challan" to Pair("Challan APK Scam", "Fake RTO e-Challan APK/link lure"),
+            "echallan" to Pair("Challan APK Scam", "Fake traffic e-Challan scam lure"),
+            "pm kisan" to Pair("Gov Scheme Scam", "Fake PM-Kisan / subsidy APK lure"),
+            "anydesk" to Pair("Screen-Share Fraud", "AnyDesk remote access scam indicator"),
+            "teamviewer" to Pair("Screen-Share Fraud", "TeamViewer remote access scam indicator"),
+            "quicksupport" to Pair("Screen-Share Fraud", "QuickSupport remote control fraud indicator"),
+            "rustdesk" to Pair("Screen-Share Fraud", "Remote desktop control fraud indicator"),
+            "screen share" to Pair("Screen-Share Fraud", "Unauthorized screen-sharing request")
+        )
+        for ((keyword, info) in dropperAndRat) {
+            if (lower.contains(keyword)) {
+                score += 55
+                if (topReason.isEmpty()) {
+                    category = info.first
+                    topReason = info.second
+                }
+            }
+        }
 
         // ── CRITICAL SCAM PATTERNS (score +50 each) ───────────────────────
         val critical = mapOf(
@@ -293,7 +266,12 @@ class EmailNotificationService : NotificationListenerService() {
             "com.yahoo.mobile.client.android.mail" -> "Yahoo Mail"
             "com.samsung.android.email.provider" -> "Samsung Email"
             "me.proton.android.mail" -> "ProtonMail"
-            else -> "Email"
+            "com.zoho.mail" -> "Zoho Mail"
+            "com.whatsapp", "com.whatsapp.w4b" -> "WhatsApp"
+            "org.telegram.messenger", "org.telegram.plus" -> "Telegram"
+            "com.instagram.android" -> "Instagram"
+            "com.google.android.apps.messaging", "com.samsung.android.messaging" -> "Messages"
+            else -> "Notification"
         }
 
         val emoji = if (analysis.verdict == "SCAM") "\uD83D\uDD34" else "⚠\uFE0F"
@@ -305,16 +283,16 @@ class EmailNotificationService : NotificationListenerService() {
             .setContentText(analysis.reason)
             .setStyle(
                 NotificationCompat.BigTextStyle()
-                    .setBigContentTitle("$emoji SafeSignal: ${analysis.verdict} Email Detected ($confidenceStr)")
+                    .setBigContentTitle("$emoji SafeSignal: ${analysis.verdict} Alert in $appName ($confidenceStr)")
                     .bigText(
                         "App: $appName\n" +
                         "From: ${title.take(60)}\n" +
                         "Preview: ${preview.take(150)}${if (preview.length > 150) "..." else ""}\n\n" +
                         "⚠\uFE0F ${analysis.reason}\n\n" +
-                        "\uD83D\uDEA8 Is email mein diye links pe click mat karein ya personal details share mat karein!\n" +
+                        "\uD83D\uDEA8 Do NOT click unknown links, install .apk files, or share OTP/UPI PIN!\n" +
                         "Cybercrime helpline: 1930"
                     )
-                    .setSummaryText("SafeSignal Email Shield")
+                    .setSummaryText("SafeSignal Notification Shield")
             )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)

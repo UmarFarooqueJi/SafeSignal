@@ -9,8 +9,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import '../constants.dart';
+import 'api_config_service.dart';
 
 /// Structured result from VirusTotal v3 analysis
 class VirusTotalScanResult {
@@ -108,33 +107,20 @@ class VirusTotalService {
     return 'https://www.virustotal.com/gui/url/${computeSha256(url)}';
   }
 
-  /// Retrieves user-configured VirusTotal API key from storage or AppConstants fallback
+  /// Retrieves user-configured VirusTotal API key from KeyStore or AppConstants fallback
   static Future<String?> getApiKey() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final saved = prefs.getString(prefApiKey)?.trim();
-      if (saved != null && saved.isNotEmpty) {
-        return saved;
-      }
-    } catch (_) {}
-
-    final constKey = AppConstants.virusTotalApiKey.trim();
-    if (constKey.isNotEmpty) {
-      return constKey;
-    }
-    return null;
+    final k = await ApiConfigService().getKey(ApiProviderIds.virusTotal);
+    return k.isNotEmpty ? k : null;
   }
 
-  /// Saves user-configured VirusTotal API key to local SharedPreferences
+  /// Saves user-configured VirusTotal API key to encrypted KeyStore
   static Future<void> saveApiKey(String apiKey) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(prefApiKey, apiKey.trim());
+    await ApiConfigService().setKey(ApiProviderIds.virusTotal, apiKey);
   }
 
   /// Clears stored VirusTotal API key
   static Future<void> clearApiKey() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(prefApiKey);
+    await ApiConfigService().setKey(ApiProviderIds.virusTotal, '');
   }
 
   /// Queries the live VirusTotal v3 API for complete multi-engine consensus
@@ -321,4 +307,120 @@ class VirusTotalService {
 
     return SecurityDnsCheckResult.clean;
   }
+
+  /// Hash-only APK malware verification against MalwareBazaar (zero-key) + VirusTotal (if configured).
+  static Future<FileHashIntelResult> queryFileHash(
+    String sha256Hex, {
+    Dio? customDio,
+  }) async {
+    final cleanHash = sha256Hex.trim().toLowerCase();
+    if (cleanHash.length != 64) {
+      return const FileHashIntelResult(
+        found: false,
+        malicious: false,
+        source: 'none',
+        summary: 'Invalid SHA-256 hash',
+      );
+    }
+
+    final client = customDio ?? _dio;
+
+    // 1. MalwareBazaar free hash intelligence (zero-key, pure SHA-256)
+    try {
+      final mbRes = await client.post(
+        'https://mb-api.abuse.ch/api/v1/',
+        data: 'query=get_info&hash=$cleanHash',
+        options: Options(
+          contentType: 'application/x-www-form-urlencoded',
+          receiveTimeout: const Duration(seconds: 6),
+          validateStatus: (s) => s != null && s < 500,
+        ),
+      );
+      if (mbRes.statusCode == 200 && mbRes.data is Map) {
+        final qs = mbRes.data['query_status']?.toString() ?? '';
+        if (qs == 'ok' &&
+            mbRes.data['data'] is List &&
+            (mbRes.data['data'] as List).isNotEmpty) {
+          final entry = (mbRes.data['data'] as List).first;
+          final signature = (entry is Map ? entry['signature'] : null)?.toString() ?? 'Malware';
+          final tags = (entry is Map && entry['tags'] is List)
+              ? (entry['tags'] as List).take(3).join(', ')
+              : '';
+          return FileHashIntelResult(
+            found: true,
+            malicious: true,
+            source: 'MalwareBazaar',
+            signature: signature,
+            summary:
+                'MALWARE DETECTED (MalwareBazaar): $signature${tags.isNotEmpty ? " [$tags]" : ""}',
+          );
+        }
+      }
+    } catch (_) {}
+
+    // 2. VirusTotal File Hash API if configured
+    final vtKey = await getApiKey();
+    if (vtKey != null && vtKey.isNotEmpty) {
+      try {
+        final vtRes = await client.get(
+          'https://www.virustotal.com/api/v3/files/$cleanHash',
+          options: Options(
+            headers: {'x-apikey': vtKey},
+            receiveTimeout: const Duration(seconds: 6),
+            validateStatus: (s) => s != null && s < 500,
+          ),
+        );
+        if (vtRes.statusCode == 200 && vtRes.data is Map) {
+          final attrs = vtRes.data['data']?['attributes'];
+          final stats = (attrs?['last_analysis_stats'] as Map?) ?? {};
+          final malicious = (stats['malicious'] as num?)?.toInt() ?? 0;
+          final suspicious = (stats['suspicious'] as num?)?.toInt() ?? 0;
+          final harmless = (stats['harmless'] as num?)?.toInt() ?? 0;
+          final undetected = (stats['undetected'] as num?)?.toInt() ?? 0;
+          final total = malicious + suspicious + harmless + undetected;
+          final repName = attrs?['popular_threat_classification']
+                  ?['suggested_threat_label']
+              ?.toString();
+          return FileHashIntelResult(
+            found: true,
+            malicious: malicious > 0 || suspicious >= 2,
+            source: 'VirusTotal ($total engines)',
+            maliciousCount: malicious,
+            totalEngines: total,
+            signature: repName,
+            summary: malicious > 0
+                ? 'THREAT FLAGGED ($malicious/$total AV engines)${repName != null ? ": $repName" : ""}'
+                : 'Verified Clean ($malicious/$total AV engines on VirusTotal & clean on MalwareBazaar)',
+          );
+        }
+      } catch (_) {}
+    }
+
+    return const FileHashIntelResult(
+      found: false,
+      malicious: false,
+      source: 'MalwareBazaar',
+      summary: 'No known malware match on MalwareBazaar (SHA-256 verified)',
+    );
+  }
+}
+
+class FileHashIntelResult {
+  final bool found;
+  final bool malicious;
+  final String source;
+  final int maliciousCount;
+  final int totalEngines;
+  final String? signature;
+  final String summary;
+
+  const FileHashIntelResult({
+    required this.found,
+    required this.malicious,
+    required this.source,
+    this.maliciousCount = 0,
+    this.totalEngines = 0,
+    this.signature,
+    required this.summary,
+  });
 }

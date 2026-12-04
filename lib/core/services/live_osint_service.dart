@@ -802,13 +802,13 @@ class LiveOsintService {
       );
     }
 
-    // Password reuse
+    // Multiple breaches exposing passwords (cannot verify plaintext reuse locally)
     if (passwordReuseCount > 1) {
       score += 18;
       reasons.add(
         ScoreReason(
           label:
-              'Reused passwords detected across $passwordReuseCount breach sources',
+              'Passwords exposed across $passwordReuseCount breach sources — rotate unique passwords',
           points: 18,
           isPositive: false,
         ),

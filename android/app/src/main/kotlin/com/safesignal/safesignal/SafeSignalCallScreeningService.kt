@@ -14,6 +14,8 @@ import android.content.Context
 import android.os.Build
 import android.telecom.Call
 import android.telecom.CallScreeningService
+import android.telecom.Connection
+import android.telecom.TelecomManager
 import androidx.annotation.RequiresApi
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,6 +70,8 @@ class SafeSignalCallScreeningService : CallScreeningService() {
         val prefs = getSharedPreferences("safesignal_call_shield", Context.MODE_PRIVATE)
         val blockTrai = prefs.getBoolean("block_trai", true)
         val blockInternational = prefs.getBoolean("block_international", false)
+        val blockUnknown = prefs.getBoolean("block_unknown", false)
+        val blockUnverified = prefs.getBoolean("block_unverified", false)
 
         // 1. Whitelist check — never block numbers explicitly trusted by the user
         val whitelist = prefs.getStringSet("custom_whitelist", emptySet()) ?: emptySet()
@@ -82,19 +86,45 @@ class SafeSignalCallScreeningService : CallScreeningService() {
             return
         }
 
+        // 1b. Explicitly check user blacklist BEFORE transactional allowlisting
+        val blacklist = prefs.getStringSet("custom_blacklist", emptySet()) ?: emptySet()
         var shouldBlock = false
         var reason = ""
 
-        // 2. Check TRAI telemarketing blocks
-        // Indian TRAI allocates 140xxxxxxx specifically for promotional telemarketers
-        if (blockTrai) {
-            if (last10.startsWith("140")) {
+        if (blacklist.contains(cleanNumber) || (last10.isNotEmpty() && blacklist.contains(last10))) {
+            shouldBlock = true
+            reason = "Custom Blocklist"
+        }
+
+        // 2. TRAI 1600/160-series RBI/SEBI/Gov verified transactional calls are allowlisted
+        val isVerified160Series = last10.startsWith("160") || digitsOnly.startsWith("160")
+
+        // 3. Private / Withheld / Restricted Caller ID check (blockUnknown)
+        if (!shouldBlock && blockUnknown && !isVerified160Series) {
+            val isRestrictedPresentation = callDetails.handlePresentation != TelecomManager.PRESENTATION_ALLOWED
+            if (isRestrictedPresentation || digitsOnly.isEmpty()) {
+                shouldBlock = true
+                reason = "Private / Withheld Caller ID"
+            }
+        }
+
+        // 4. Carrier STIR/SHAKEN Attestation Failure check (API 30+)
+        if (!shouldBlock && blockUnverified && !isVerified160Series && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (callDetails.callerNumberVerificationStatus == Connection.VERIFICATION_STATUS_FAILED) {
+                shouldBlock = true
+                reason = "Failed STIR/SHAKEN Carrier Attestation (Potential Spoof)"
+            }
+        }
+
+        // 5. Check TRAI telemarketing blocks (140xxxxxxx promotional series)
+        if (!shouldBlock && blockTrai && !isVerified160Series) {
+            if (last10.startsWith("140") || digitsOnly.startsWith("91140") || digitsOnly.startsWith("140")) {
                 shouldBlock = true
                 reason = "TRAI Telemarketer Prefix (140 series)"
             }
         }
 
-        // 2. Check international spoofing prefixes (+92, +84, +234, +4470, +93, +212, +252)
+        // 6. Check international VoIP spoofing prefixes (+92, +84, +234, +4470, +93, +212, +252)
         if (!shouldBlock && blockInternational) {
             val highRiskPrefixes = listOf("+92", "+84", "+234", "+4470", "+93", "+212", "+252")
             for (prefix in highRiskPrefixes) {
@@ -103,15 +133,6 @@ class SafeSignalCallScreeningService : CallScreeningService() {
                     reason = "High-Risk International VoIP Spoof ($prefix)"
                     break
                 }
-            }
-        }
-
-        // 3. User custom blocklist
-        if (!shouldBlock) {
-            val blacklist = prefs.getStringSet("custom_blacklist", emptySet()) ?: emptySet()
-            if (blacklist.contains(cleanNumber) || (last10.isNotEmpty() && blacklist.contains(last10))) {
-                shouldBlock = true
-                reason = "Custom Blocklist"
             }
         }
 

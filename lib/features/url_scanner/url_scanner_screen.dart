@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../core/theme/app_theme.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:dio/dio.dart';
@@ -179,23 +180,28 @@ class _UrlScannerScreenState extends State<UrlScannerScreen>
       statusColor = AppTheme.primary;
     }
 
+    final appBarBorder = isDark ? Colors.white24 : Colors.black12;
+    final appBarIconColor = isDark ? Colors.white70 : const Color(0xFF1E293B);
+
     return Scaffold(
       backgroundColor: bg,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         surfaceTintColor: Colors.transparent,
+        systemOverlayStyle:
+            isDark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
         leading: Padding(
           padding: const EdgeInsets.only(left: 16.0),
           child: Container(
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              border: Border.all(color: Colors.white24, width: 1.5),
+              border: Border.all(color: appBarBorder, width: 1.5),
             ),
             child: IconButton(
-              icon: const Icon(
+              icon: Icon(
                 Icons.grid_view_rounded,
-                color: Colors.white54,
+                color: appBarIconColor,
                 size: 20,
               ),
               onPressed: () => Navigator.pop(context),
@@ -216,9 +222,9 @@ class _UrlScannerScreenState extends State<UrlScannerScreen>
         actions: [
           IconButton(
             visualDensity: VisualDensity.compact,
-            icon: const Icon(
+            icon: Icon(
               Icons.vpn_key_outlined,
-              color: Colors.white54,
+              color: appBarIconColor,
               size: 20,
             ),
             tooltip: 'Configure VirusTotal API Key',
@@ -229,12 +235,12 @@ class _UrlScannerScreenState extends State<UrlScannerScreen>
             child: Container(
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                border: Border.all(color: Colors.white24, width: 1.5),
+                border: Border.all(color: appBarBorder, width: 1.5),
               ),
               child: IconButton(
-                icon: const Icon(
+                icon: Icon(
                   Icons.radar_rounded,
-                  color: Colors.white54,
+                  color: appBarIconColor,
                   size: 20,
                 ),
                 tooltip: 'Titan Radar Diagnostics',
@@ -375,9 +381,9 @@ class _UrlScannerScreenState extends State<UrlScannerScreen>
                                 color: Colors.white,
                               ),
                             )
-                          : Icon(
+                          : const Icon(
                               Icons.language,
-                              color: isDark ? Colors.white : Colors.black87,
+                              color: Colors.white,
                               size: 24,
                             ),
                       const SizedBox(width: 8),
@@ -1416,17 +1422,19 @@ class _UrlScannerScreenState extends State<UrlScannerScreen>
 
   Widget _cardHeader(String title, bool isDark) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 9),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       decoration: BoxDecoration(
         color: const Color(0xFF5D1D05),
         borderRadius: BorderRadius.circular(20),
       ),
       child: Text(
         title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: const TextStyle(
           color: Colors.white,
           fontWeight: FontWeight.w600,
-          fontSize: 13,
+          fontSize: 12.5,
         ),
       ),
     );
@@ -1519,56 +1527,62 @@ class _UrlScannerScreenState extends State<UrlScannerScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              _cardHeader('SafeSignal Titan Cyber Radar™', isDark),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  color: (hasThreatFound
-                          ? const Color(0xFFFF8A65)
-                          : const Color(0xFF10B981))
-                      .withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: hasThreatFound
-                        ? const Color(0xFFFF8A65)
-                        : const Color(0xFF10B981),
-                    width: 1,
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                _cardHeader('SafeSignal Titan Cyber Radar™', isDark),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
                   ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      hasThreatFound
-                          ? Icons.warning_amber_rounded
-                          : Icons.verified_user_rounded,
-                      size: 13,
+                  decoration: BoxDecoration(
+                    color: (hasThreatFound
+                            ? const Color(0xFFFF8A65)
+                            : const Color(0xFF10B981))
+                        .withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
                       color: hasThreatFound
                           ? const Color(0xFFFF8A65)
                           : const Color(0xFF10B981),
+                      width: 1,
                     ),
-                    const SizedBox(width: 4),
-                    Text(
-                      hasThreatFound ? 'ACTIVE THREAT' : '6 ENGINES CLEAN',
-                      style: TextStyle(
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        hasThreatFound
+                            ? Icons.warning_amber_rounded
+                            : Icons.verified_user_rounded,
+                        size: 13,
                         color: hasThreatFound
                             ? const Color(0xFFFF8A65)
                             : const Color(0xFF10B981),
-                        fontWeight: FontWeight.bold,
-                        fontSize: 10.5,
-                        letterSpacing: 0.4,
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 4),
+                      Text(
+                        hasThreatFound ? 'ACTIVE THREAT' : '6 ENGINES CLEAN',
+                        style: TextStyle(
+                          color: hasThreatFound
+                              ? const Color(0xFFFF8A65)
+                              : const Color(0xFF10B981),
+                          fontWeight: FontWeight.bold,
+                          fontSize: 10.5,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
           const SizedBox(height: 20),
 
@@ -1673,20 +1687,35 @@ class _UrlScannerScreenState extends State<UrlScannerScreen>
           // Action row: In-App Deep Forensic Audit Diagnostics
           SizedBox(
             width: double.infinity,
-            child: OutlinedButton.icon(
+            child: OutlinedButton(
               style: OutlinedButton.styleFrom(
                 foregroundColor: const Color(0xFF38BDF8),
                 side: const BorderSide(color: Color(0xFF38BDF8), width: 1.4),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(14),
                 ),
-                padding: const EdgeInsets.symmetric(vertical: 12),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 12,
+                ),
               ),
               onPressed: () => _showForensicAuditDialog(result),
-              icon: const Icon(Icons.analytics_rounded, size: 18),
-              label: const Text(
-                'View Deep Forensic Diagnostics (In-App)',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+              child: const FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.analytics_rounded, size: 18),
+                    SizedBox(width: 8),
+                    Text(
+                      'View Deep Forensic Diagnostics (In-App)',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

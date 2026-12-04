@@ -14,7 +14,6 @@ import 'package:cached_network_image/cached_network_image.dart';
 import '../../core/services/hibp_service.dart';
 import '../../core/services/live_osint_service.dart';
 import '../../core/services/llm_orchestrator.dart';
-import '../url_scanner/in_app_browser_screen.dart';
 
 enum _Phase { idle, scanning, done, error }
 
@@ -257,6 +256,41 @@ class _EmailBreachScreenState extends State<EmailBreachScreen> {
               // Primary Scan Button
               _buildScanButton(),
 
+              const SizedBox(height: 12),
+
+              // Zero-Knowledge Password Leak Check (HIBP k-Anonymity SHA-1)
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF7C4DFF),
+                    side: const BorderSide(
+                      color: Color(0xFF7C4DFF),
+                      width: 1.3,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                  ),
+                  onPressed: () => _showPasswordLeakDialog(isDark),
+                  icon: const Icon(Icons.password_rounded, size: 18),
+                  label: const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      'Check Leaked Password (Zero-Knowledge SHA-1)',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
               if (_phase == _Phase.error)
                 const Padding(
                   padding: EdgeInsets.only(top: 40),
@@ -283,6 +317,137 @@ class _EmailBreachScreenState extends State<EmailBreachScreen> {
     );
   }
 
+
+  Future<void> _showPasswordLeakDialog(bool isDark) async {
+    final pwdCtrl = TextEditingController();
+    bool checking = false;
+    int? count;
+    String? err;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dlgCtx) => StatefulBuilder(
+        builder: (ctx, setDlgState) {
+          final fg = isDark ? Colors.white : const Color(0xFF0F172A);
+          final bg = isDark ? const Color(0xFF0F172A) : Colors.white;
+          return AlertDialog(
+            backgroundColor: bg,
+            title: Text(
+              'Zero-Knowledge Password Audit',
+              style: TextStyle(
+                color: fg,
+                fontSize: 17,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Only the first 5 characters of your password\'s SHA-1 hash leave this device via HIBP k-Anonymity. Your password is never transmitted or stored.',
+                  style: TextStyle(
+                    color: isDark ? Colors.white70 : Colors.black54,
+                    fontSize: 12,
+                    height: 1.35,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: pwdCtrl,
+                  obscureText: true,
+                  enableSuggestions: false,
+                  autocorrect: false,
+                  style: TextStyle(color: fg),
+                  decoration: InputDecoration(
+                    labelText: 'Enter password to verify',
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    isDense: true,
+                  ),
+                ),
+                if (count != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: (count! > 0
+                              ? const Color(0xFFEF4444)
+                              : const Color(0xFF10B981))
+                          .withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      count! > 0
+                          ? 'LEAKED: Seen $count times in dark-web dumps! Change this password immediately.'
+                          : 'SAFE: 0 occurrences found in Pwned Passwords database.',
+                      style: TextStyle(
+                        color: count! > 0
+                            ? const Color(0xFFEF4444)
+                            : const Color(0xFF10B981),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+                if (err != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    err!,
+                    style: const TextStyle(
+                      color: Color(0xFFEF4444),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dlgCtx),
+                child: const Text('Close'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF7C4DFF),
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: checking
+                    ? null
+                    : () async {
+                        if (pwdCtrl.text.isEmpty) return;
+                        setDlgState(() {
+                          checking = true;
+                          count = null;
+                          err = null;
+                        });
+                        try {
+                          final hits = await _hibp.checkPasswordPwned(
+                            pwdCtrl.text,
+                          );
+                          setDlgState(() {
+                            checking = false;
+                            count = hits;
+                          });
+                        } catch (e) {
+                          setDlgState(() {
+                            checking = false;
+                            err = 'Network error checking HIBP k-Anonymity API.';
+                          });
+                        }
+                      },
+                child: Text(checking ? 'Checking...' : 'Verify Hash'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    pwdCtrl.dispose();
+  }
 
   Widget _buildEmailInput(bool isDark, Color textColor) {
     return TextField(

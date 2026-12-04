@@ -8,8 +8,8 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import '../constants.dart';
 import '../models/ai_verdict.dart';
+import 'api_config_service.dart';
 import 'local_rule_engine.dart';
 
 /// LLM Orchestration Layer with circuit breaker + failover.
@@ -43,17 +43,46 @@ class LlmOrchestrator {
       return ruleVerdict;
     }
 
-    // Zero-Cloud / Air-Gapped Mode: return local verdict immediately without network overhead
-    if (AppConstants.isAirGappedMode ||
-        (AppConstants.openRouterApiKey.isEmpty &&
-            AppConstants.deepSeekApiKey.isEmpty)) {
+    final apiCfg = ApiConfigService();
+    await apiCfg.init();
+
+    // Hybrid BYOK Gate: return local verdict immediately unless user enabled Hybrid AI with a key
+    if (!apiCfg.hybridAiEnabled ||
+        (!apiCfg.hasKeySync(ApiProviderIds.gemini) &&
+            !apiCfg.hasKeySync(ApiProviderIds.openRouter) &&
+            !apiCfg.hasKeySync(ApiProviderIds.deepSeek))) {
       return ruleVerdict.copyWith(isOffline: true);
     }
 
-    // Try cloud providers in order: OpenRouter Claude (primary) → DeepSeek (secondary)
-    final providers = [
-      _Provider(name: 'openrouter', analyze: (t, l) => _callOpenRouter(t, l)),
-      _Provider(name: 'deepseek', analyze: (t, l) => _callDeepSeek(t, l)),
+    // Try configured cloud providers in priority order: Gemini → OpenRouter → DeepSeek
+    final providers = <_Provider>[
+      if (apiCfg.hasKeySync(ApiProviderIds.gemini))
+        _Provider(
+          name: 'gemini',
+          analyze: (t, l) => _callGemini(
+            t,
+            l,
+            apiKey: apiCfg.getKeySync(ApiProviderIds.gemini),
+          ),
+        ),
+      if (apiCfg.hasKeySync(ApiProviderIds.openRouter))
+        _Provider(
+          name: 'openrouter',
+          analyze: (t, l) => _callOpenRouter(
+            t,
+            l,
+            apiKey: apiCfg.getKeySync(ApiProviderIds.openRouter),
+          ),
+        ),
+      if (apiCfg.hasKeySync(ApiProviderIds.deepSeek))
+        _Provider(
+          name: 'deepseek',
+          analyze: (t, l) => _callDeepSeek(
+            t,
+            l,
+            apiKey: apiCfg.getKeySync(ApiProviderIds.deepSeek),
+          ),
+        ),
     ];
 
     for (final provider in providers) {
@@ -81,8 +110,74 @@ class LlmOrchestrator {
     return ruleVerdict.copyWith(isOffline: true);
   }
 
+  // ─── Gemini provider (primary BYOK) ────────────────────────────────────────
+  Future<AiVerdict> _callGemini(
+    String text,
+    String language, {
+    required String apiKey,
+  }) async {
+    final langName = language == 'hi'
+        ? 'Hindi (Devanagari or Hinglish acceptable)'
+        : 'English';
+
+    final prompt = '''
+You are SafeSignal — India's elite AI cybersecurity expert. Analyze the following content for scams, fraud, and security threats.
+RESPOND ONLY WITH A VALID JSON OBJECT — no markdown, no code blocks:
+{
+  "verdict": "SCAM" or "SUSPICIOUS" or "SAFE",
+  "riskScore": 0 to 100,
+  "confidence": 0.0 to 1.0,
+  "reasons": ["specific red flag 1", "specific red flag 2", "specific red flag 3"],
+  "whatToDo": ["clear step 1", "clear step 2", "report to 1930 or cybercrime.gov.in"],
+  "summary": "2-3 sentence plain language summary"
+}
+Write ALL text in $langName.
+
+Analyze this content:
+$text''';
+
+    final response = await _dio.post(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
+      queryParameters: {'key': apiKey},
+      options: Options(
+        headers: {'Content-Type': 'application/json'},
+        sendTimeout: const Duration(seconds: 20),
+        receiveTimeout: const Duration(seconds: 20),
+      ),
+      data: {
+        'contents': [
+          {
+            'parts': [
+              {'text': prompt},
+            ],
+          },
+        ],
+        'generationConfig': {
+          'temperature': 0.1,
+          'responseMimeType': 'application/json',
+        },
+      },
+    );
+
+    final content =
+        response.data['candidates'][0]['content']['parts'][0]['text'] as String;
+    String jsonStr = content.trim();
+    if (jsonStr.startsWith('```')) {
+      jsonStr = jsonStr.replaceAll(RegExp(r'```[a-z]*\n?'), '').trim();
+    }
+    if (jsonStr.endsWith('```')) {
+      jsonStr = jsonStr.substring(0, jsonStr.length - 3).trim();
+    }
+    final json = jsonDecode(jsonStr) as Map<String, dynamic>;
+    return AiVerdict.fromJson({...json, 'provider': 'gemini'});
+  }
+
   // ─── OpenRouter provider (Claude Haiku) ───────────────────────────────────
-  Future<AiVerdict> _callOpenRouter(String text, String language) async {
+  Future<AiVerdict> _callOpenRouter(
+    String text,
+    String language, {
+    required String apiKey,
+  }) async {
     final langName = language == 'hi'
         ? 'Hindi (Devanagari or Hinglish acceptable)'
         : 'English';
@@ -108,7 +203,7 @@ Write ALL text in $langName.
       options: Options(
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${AppConstants.openRouterApiKey}',
+          'Authorization': 'Bearer $apiKey',
           'HTTP-Referer': 'https://github.com/UmarFarooqueJi/SafeSignal',
         },
         sendTimeout: const Duration(seconds: 20),
@@ -139,7 +234,11 @@ Write ALL text in $langName.
   }
 
   // ─── DeepSeek provider (failover) ─────────────────────────────────────────
-  Future<AiVerdict> _callDeepSeek(String text, String language) async {
+  Future<AiVerdict> _callDeepSeek(
+    String text,
+    String language, {
+    required String apiKey,
+  }) async {
     final langName = language == 'hi'
         ? 'Hindi (Devanagari or Hinglish acceptable)'
         : 'English';
@@ -164,7 +263,7 @@ Write ALL text in $langName.
       options: Options(
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${AppConstants.deepSeekApiKey}',
+          'Authorization': 'Bearer $apiKey',
         },
         sendTimeout: const Duration(seconds: 20),
         receiveTimeout: const Duration(seconds: 20),

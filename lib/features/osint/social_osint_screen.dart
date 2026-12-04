@@ -81,6 +81,8 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
   String _activeQuery = '';
   List<OsintProfile> _foundProfiles = [];
   List<OsintProfile> _unconfirmedLinks = [];
+  List<String> _unreachablePlatforms = [];
+  String _errorMessage = '';
   String _currentStep = '';
 
   @override
@@ -100,15 +102,36 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
   }
 
   String _cleanHtml(String text) {
-    return text
-        .replaceAll('&#064;', '@')
+    var out = text
         .replaceAll('&amp;', '&')
-        .replaceAll('&#x2022;', 'â€¢')
+        .replaceAll('&#064;', '@')
+        .replaceAll('&#64;', '@')
         .replaceAll('&quot;', '"')
         .replaceAll('&#39;', "'")
+        .replaceAll('&apos;', "'")
         .replaceAll('&lt;', '<')
         .replaceAll('&gt;', '>')
-        .trim();
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll('&bull;', '•')
+        .replaceAll('&ndash;', '–')
+        .replaceAll('&mdash;', '—')
+        .replaceAll('â€¢', '•');
+
+    // Decode hex numeric HTML entities including surrogate-pair astral emoji/fonts
+    out = out.replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
+      final cp = int.tryParse(m.group(1)!, radix: 16);
+      if (cp == null || cp <= 0 || cp > 0x10FFFF) return m.group(0)!;
+      return String.fromCharCodes([cp]);
+    });
+
+    // Decode decimal numeric HTML entities
+    out = out.replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+      final cp = int.tryParse(m.group(1)!);
+      if (cp == null || cp <= 0 || cp > 0x10FFFF) return m.group(0)!;
+      return String.fromCharCodes([cp]);
+    });
+
+    return out.trim();
   }
 
   String _formatCount(dynamic val) {
@@ -142,31 +165,66 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
       _state = _ScanState.scanning;
       _foundProfiles = [];
       _unconfirmedLinks = [];
+      _unreachablePlatforms = [];
+      _errorMessage = '';
       _currentStep = 'Initializing deep OSINT recon...';
     });
 
     try {
       _setStep('Interrogating top social & developer networks...');
 
+      final unreachable = <String>[];
+      Future<OsintProfile?> runProbe(
+        String platformName,
+        Future<OsintProfile?> Function() fn,
+      ) async {
+        try {
+          return await fn();
+        } on DioException catch (e) {
+          final code = e.response?.statusCode;
+          if (code != 404) {
+            unreachable.add(
+              code != null ? '$platformName (HTTP $code)' : platformName,
+            );
+          }
+          return null;
+        } catch (_) {
+          unreachable.add(platformName);
+          return null;
+        }
+      }
+
       // Concurrently query multi-platform public intelligence endpoints
       final results = await Future.wait([
-        _scanInstagram(raw),
-        _scanXTwitter(raw),
-        _scanThreads(raw),
-        _scanYouTube(raw),
-        _scanTelegram(raw),
-        _scanGitHub(raw),
-        _scanReddit(raw),
-        _scanDevTo(raw),
-        _scanHackerNews(raw),
-        _scanChessCom(raw),
-        _scanGitLab(raw),
+        runProbe('Instagram', () => _scanInstagram(raw)),
+        runProbe('X (Twitter)', () => _scanXTwitter(raw)),
+        runProbe('Threads', () => _scanThreads(raw)),
+        runProbe('YouTube', () => _scanYouTube(raw)),
+        runProbe('Telegram', () => _scanTelegram(raw)),
+        runProbe('GitHub', () => _scanGitHub(raw)),
+        runProbe('Reddit', () => _scanReddit(raw)),
+        runProbe('Dev.to', () => _scanDevTo(raw)),
+        runProbe('Hacker News', () => _scanHackerNews(raw)),
+        runProbe('Chess.com', () => _scanChessCom(raw)),
+        runProbe('GitLab', () => _scanGitLab(raw)),
       ]);
 
       final found = results
           .whereType<OsintProfile>()
           .where((p) => p.isFound)
           .toList();
+
+      if (found.isEmpty && unreachable.length >= 6) {
+        if (mounted) {
+          setState(() {
+            _unreachablePlatforms = unreachable;
+            _errorMessage =
+                'Could not reach ${unreachable.length}/11 OSINT sources (offline, DNS/VPN timeout, or blocked). Check internet/VPN and retry.';
+            _state = _ScanState.error;
+          });
+        }
+        return;
+      }
 
       // Sort with top social & community networks prioritized
       found.sort((a, b) {
@@ -178,7 +236,7 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
           'Telegram',
           'GitHub',
           'Reddit',
-          'Dev.to',
+          'Dev.to Community',
           'Hacker News (YC)',
           'Chess.com',
           'GitLab',
@@ -197,422 +255,454 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
       setState(() {
         _foundProfiles = found;
         _unconfirmedLinks = unconfirmed;
+        _unreachablePlatforms = unreachable;
         _state = _ScanState.done;
       });
     } catch (e) {
       debugPrint('OSINT Scan error: $e');
-      setState(() => _state = _ScanState.error);
+      setState(() {
+        _errorMessage =
+            'Failed to complete OSINT scan. Check network connection and retry.';
+        _state = _ScanState.error;
+      });
     }
   }
 
   // â”€â”€â”€ 1. Instagram Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanInstagram(String user) async {
-    try {
-      final res = await _dio.get(
-        'https://www.instagram.com/$user/',
-        options: Options(
-          headers: {
-            'User-Agent':
-                'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
-            'Accept':
-                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          },
-        ),
+    final res = await _dio.get(
+      'https://www.instagram.com/$user/',
+      options: Options(
+        headers: {
+          'User-Agent':
+              'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+          'Accept':
+              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      ),
+    );
+    final body = res.data?.toString() ?? '';
+    if (res.realUri.path.contains('/accounts/login')) return null;
+    if (body.isEmpty || res.statusCode == 404) return null;
+
+    final descMatch = RegExp(
+      r'<meta property="og:description" content="([^"]+)"',
+    ).firstMatch(body);
+    final titleMatch = RegExp(
+      r'<meta property="og:title" content="([^"]+)"',
+    ).firstMatch(body);
+    final imgMatch = RegExp(
+      r'<meta property="og:image" content="([^"]+)"',
+    ).firstMatch(body);
+
+    final rawDesc = _cleanHtml(descMatch?.group(1) ?? '');
+    final rawTitle = _cleanHtml(titleMatch?.group(1) ?? '');
+    String? avatar = imgMatch?.group(1);
+    if (avatar != null) {
+      avatar = avatar.replaceAll('&amp;', '&');
+    }
+
+    // Check if user actually exists on Instagram
+    if (rawDesc.contains('Followers') ||
+        rawTitle.contains('Instagram photos and videos') ||
+        rawTitle.toLowerCase().contains('(@${user.toLowerCase()})')) {
+      String name = user;
+      final nameMatch = RegExp(
+        r'^(.*?)\s*\(@',
+        caseSensitive: false,
+      ).firstMatch(rawTitle);
+      if (nameMatch != null && nameMatch.group(1)!.trim().isNotEmpty) {
+        name = _cleanHtml(nameMatch.group(1)!);
+      }
+
+      final statsMap = <String, String>{};
+      final statsRegex = RegExp(
+        r'([0-9.,KMBkmb]+)\s+Followers,\s+([0-9.,KMBkmb]+)\s+Following,\s+([0-9.,KMBkmb]+)\s+Posts',
       );
-      final body = res.data?.toString() ?? '';
-      if (body.isEmpty || res.statusCode == 404) return null;
-
-      final descMatch = RegExp(
-        r'<meta property="og:description" content="([^"]+)"',
-      ).firstMatch(body);
-      final titleMatch = RegExp(
-        r'<meta property="og:title" content="([^"]+)"',
-      ).firstMatch(body);
-      final imgMatch = RegExp(
-        r'<meta property="og:image" content="([^"]+)"',
-      ).firstMatch(body);
-
-      final rawDesc = descMatch?.group(1) ?? '';
-      final rawTitle = titleMatch?.group(1) ?? '';
-      String? avatar = imgMatch?.group(1);
-      if (avatar != null) {
-        avatar = avatar.replaceAll('&amp;', '&');
+      final m = statsRegex.firstMatch(rawDesc);
+      if (m != null) {
+        statsMap['Followers'] = m.group(1)!;
+        statsMap['Following'] = m.group(2)!;
+        statsMap['Posts'] = m.group(3)!;
       }
 
-      // Check if user actually exists on Instagram
-      if (rawDesc.contains('Followers') ||
-          rawTitle.contains('Instagram photos and videos')) {
-        String name = user;
-        final nameMatch = RegExp(
-          r'^(.*?)\s*\((\@|\&#064;)',
-          caseSensitive: false,
-        ).firstMatch(rawTitle);
-        if (nameMatch != null && nameMatch.group(1)!.trim().isNotEmpty) {
-          name = _cleanHtml(nameMatch.group(1)!);
-        }
-
-        final statsMap = <String, String>{};
-        final statsRegex = RegExp(
-          r'([0-9.,KMBkmb]+)\s+Followers,\s+([0-9.,KMBkmb]+)\s+Following,\s+([0-9.,KMBkmb]+)\s+Posts',
-        );
-        final m = statsRegex.firstMatch(rawDesc);
-        if (m != null) {
-          statsMap['Followers'] = m.group(1)!;
-          statsMap['Following'] = m.group(2)!;
-          statsMap['Posts'] = m.group(3)!;
-        }
-
-        return OsintProfile(
-          platform: 'Instagram',
-          category: 'Social Media & Photos',
-          profileUrl: 'https://www.instagram.com/$user/',
-          icon: Icons.camera_alt_rounded,
-          brandColor: const Color(0xFFE1306C),
-          isFound: true,
-          avatarUrl: avatar,
-          displayName: name,
-          handle: '@$user',
-          bio: 'Verified active Instagram profile account.',
-          stats: statsMap,
-        );
-      }
-    } catch (_) {}
+      return OsintProfile(
+        platform: 'Instagram',
+        category: 'Social Media & Photos',
+        profileUrl: 'https://www.instagram.com/$user/',
+        icon: Icons.camera_alt_rounded,
+        brandColor: const Color(0xFFE1306C),
+        isFound: true,
+        avatarUrl: avatar,
+        displayName: name,
+        handle: '@$user',
+        bio: 'Verified active Instagram profile account.',
+        stats: statsMap,
+      );
+    }
     return null;
   }
 
   // â”€â”€â”€ 2. X / Twitter Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanXTwitter(String user) async {
-    try {
-      final res = await _dio.get('https://api.fxtwitter.com/$user');
-      if (res.statusCode == 200 &&
-          res.data is Map &&
-          res.data['user'] != null) {
-        final u = res.data['user'] as Map;
-        final name = u['name']?.toString() ?? user;
-        final screenName = u['screen_name']?.toString() ?? user;
-        String? avatar = u['avatar_url']?.toString();
-        if (avatar != null && avatar.contains('_normal')) {
-          avatar = avatar.replaceAll('_normal', '_400x400');
-        }
-        final desc = u['description']?.toString();
-        final followers = _formatCount(u['followers']);
-        final following = _formatCount(u['following']);
-        final tweets = _formatCount(u['tweets']);
-        final joined = u['joined']?.toString();
-        String? memberSince;
-        if (joined != null && joined.isNotEmpty) {
-          try {
-            // "Tue Jun 02 20:12:29 +0000 2009"
-            final parts = joined.split(' ');
-            if (parts.length >= 6) {
-              memberSince = 'Joined ${parts[1]} ${parts[5]}';
-            }
-          } catch (_) {}
-        }
-
-        return OsintProfile(
-          platform: 'X (Twitter)',
-          category: 'Microblogging & Social',
-          profileUrl: 'https://x.com/$screenName',
-          icon: Icons.alternate_email_rounded,
-          brandColor: Colors.black,
-          isFound: true,
-          avatarUrl: avatar,
-          displayName: name,
-          handle: '@$screenName',
-          bio: desc != null && desc.isNotEmpty ? desc : null,
-          createdDate: memberSince,
-          stats: {
-            'Followers': followers,
-            'Following': following,
-            'Posts / Tweets': tweets,
-          },
-        );
+    final res = await _dio.get('https://api.fxtwitter.com/$user');
+    if (res.statusCode == 200 &&
+        res.data is Map &&
+        res.data['user'] != null) {
+      final u = res.data['user'] as Map;
+      final name = u['name']?.toString() ?? user;
+      final screenName = u['screen_name']?.toString() ?? user;
+      String? avatar = u['avatar_url']?.toString();
+      if (avatar != null && avatar.contains('_normal')) {
+        avatar = avatar.replaceAll('_normal', '_400x400');
       }
-    } catch (_) {}
+      final desc = u['description']?.toString();
+      final followers = _formatCount(u['followers']);
+      final following = _formatCount(u['following']);
+      final tweets = _formatCount(u['tweets']);
+      final joined = u['joined']?.toString();
+      String? memberSince;
+      if (joined != null && joined.isNotEmpty) {
+        try {
+          final parts = joined.split(' ');
+          if (parts.length >= 6) {
+            memberSince = 'Joined ${parts[1]} ${parts[5]}';
+          }
+        } catch (_) {}
+      }
+
+      return OsintProfile(
+        platform: 'X (Twitter)',
+        category: 'Microblogging & Social',
+        profileUrl: 'https://x.com/$screenName',
+        icon: Icons.alternate_email_rounded,
+        brandColor: Colors.black,
+        isFound: true,
+        avatarUrl: avatar,
+        displayName: name,
+        handle: '@$screenName',
+        bio: desc != null && desc.isNotEmpty ? desc : null,
+        createdDate: memberSince,
+        stats: {
+          'Followers': followers,
+          'Following': following,
+          'Posts / Tweets': tweets,
+        },
+      );
+    }
     return null;
   }
 
   // â”€â”€â”€ 3. Threads Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanThreads(String user) async {
-    try {
-      final res = await _dio.get(
-        'https://www.threads.net/@$user',
-        options: Options(
-          headers: {
-            'User-Agent':
-                'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
-          },
-        ),
+    final res = await _dio.get(
+      'https://www.threads.net/@$user',
+      options: Options(
+        headers: {
+          'User-Agent':
+              'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+        },
+      ),
+    );
+    final body = res.data?.toString() ?? '';
+    if (body.isEmpty || res.statusCode == 404) return null;
+
+    final descMatch = RegExp(
+      r'<meta property="og:description" content="([^"]+)"',
+    ).firstMatch(body);
+    final titleMatch = RegExp(
+      r'<meta property="og:title" content="([^"]+)"',
+    ).firstMatch(body);
+    final imgMatch = RegExp(
+      r'<meta property="og:image" content="([^"]+)"',
+    ).firstMatch(body);
+
+    final rawDesc = _cleanHtml(descMatch?.group(1) ?? '');
+    final rawTitle = _cleanHtml(titleMatch?.group(1) ?? '');
+    String? avatar = imgMatch?.group(1);
+    if (avatar != null) {
+      avatar = avatar.replaceAll('&amp;', '&');
+    }
+
+    if (rawTitle.toLowerCase().contains('threads') ||
+        rawDesc.contains('Followers') ||
+        rawTitle.toLowerCase().contains('(@${user.toLowerCase()})')) {
+      String name = user;
+      final nameMatch = RegExp(
+        r'^(.*?)\s*\(@',
+        caseSensitive: false,
+      ).firstMatch(rawTitle);
+      if (nameMatch != null && nameMatch.group(1)!.trim().isNotEmpty) {
+        name = _cleanHtml(nameMatch.group(1)!);
+      }
+
+      final statsMap = <String, String>{};
+      final fMatch = RegExp(
+        r'([0-9.,KMBkmb]+)\s+Followers',
+      ).firstMatch(rawDesc);
+      if (fMatch != null) statsMap['Followers'] = fMatch.group(1)!;
+
+      final thMatch = RegExp(
+        r'([0-9.,KMBkmb]+)\s+Threads',
+      ).firstMatch(rawDesc);
+      if (thMatch != null) statsMap['Threads'] = thMatch.group(1)!;
+
+      return OsintProfile(
+        platform: 'Threads',
+        category: 'Social Conversations',
+        profileUrl: 'https://www.threads.net/@$user',
+        icon: Icons.alternate_email_rounded,
+        brandColor: const Color(0xFF101010),
+        isFound: true,
+        avatarUrl: avatar,
+        displayName: name,
+        handle: '@$user',
+        bio: rawDesc,
+        stats: statsMap,
       );
-      final body = res.data?.toString() ?? '';
-      if (body.isEmpty || res.statusCode == 404) return null;
-
-      final descMatch = RegExp(
-        r'<meta property="og:description" content="([^"]+)"',
-      ).firstMatch(body);
-      final titleMatch = RegExp(
-        r'<meta property="og:title" content="([^"]+)"',
-      ).firstMatch(body);
-      final imgMatch = RegExp(
-        r'<meta property="og:image" content="([^"]+)"',
-      ).firstMatch(body);
-
-      final rawDesc = descMatch?.group(1) ?? '';
-      final rawTitle = titleMatch?.group(1) ?? '';
-      String? avatar = imgMatch?.group(1);
-      if (avatar != null) {
-        avatar = avatar.replaceAll('&amp;', '&');
-      }
-
-      if (rawTitle.toLowerCase().contains('threads') ||
-          rawDesc.contains('Followers')) {
-        String name = user;
-        final nameMatch = RegExp(
-          r'^(.*?)\s*\((\@|\&#064;)',
-          caseSensitive: false,
-        ).firstMatch(rawTitle);
-        if (nameMatch != null && nameMatch.group(1)!.trim().isNotEmpty) {
-          name = _cleanHtml(nameMatch.group(1)!);
-        }
-
-        final statsMap = <String, String>{};
-        final fMatch = RegExp(
-          r'([0-9.,KMBkmb]+)\s+Followers',
-        ).firstMatch(rawDesc);
-        if (fMatch != null) statsMap['Followers'] = fMatch.group(1)!;
-
-        final thMatch = RegExp(
-          r'([0-9.,KMBkmb]+)\s+Threads',
-        ).firstMatch(rawDesc);
-        if (thMatch != null) statsMap['Threads'] = thMatch.group(1)!;
-
-        return OsintProfile(
-          platform: 'Threads',
-          category: 'Social Conversations',
-          profileUrl: 'https://www.threads.net/@$user',
-          icon: Icons.alternate_email_rounded,
-          brandColor: const Color(0xFF101010),
-          isFound: true,
-          avatarUrl: avatar,
-          displayName: name,
-          handle: '@$user',
-          bio: _cleanHtml(rawDesc),
-          stats: statsMap,
-        );
-      }
-    } catch (_) {}
+    }
     return null;
   }
 
   // â”€â”€â”€ 4. YouTube Channel Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanYouTube(String user) async {
-    try {
-      final res = await _dio.get('https://www.youtube.com/@$user');
-      final body = res.data?.toString() ?? '';
-      if (body.isEmpty || res.statusCode == 404) return null;
+    final res = await _dio.get('https://www.youtube.com/@$user');
+    final body = res.data?.toString() ?? '';
+    if (body.isEmpty || res.statusCode == 404) return null;
 
-      final titleMatch = RegExp(
-        r'<meta property="og:title" content="([^"]+)"',
-      ).firstMatch(body);
-      final descMatch = RegExp(
-        r'<meta property="og:description" content="([^"]+)"',
-      ).firstMatch(body);
-      final imgMatch = RegExp(
-        r'<meta property="og:image" content="([^"]+)"',
-      ).firstMatch(body);
+    final titleMatch = RegExp(
+      r'<meta property="og:title" content="([^"]+)"',
+    ).firstMatch(body);
+    final descMatch = RegExp(
+      r'<meta property="og:description" content="([^"]+)"',
+    ).firstMatch(body);
+    final imgMatch = RegExp(
+      r'<meta property="og:image" content="([^"]+)"',
+    ).firstMatch(body);
 
-      final title = titleMatch?.group(1);
-      final desc = descMatch?.group(1);
-      final img = imgMatch?.group(1);
+    final rawTitle = titleMatch?.group(1);
+    final cleanedTitle = rawTitle != null ? _cleanHtml(rawTitle) : null;
+    final desc = descMatch?.group(1);
+    final img = imgMatch?.group(1);
+    final hasChannelCanonical = body.contains('youtube.com/channel/');
 
-      if (title != null &&
-          !title.toLowerCase().contains('404 not found') &&
-          !title.toLowerCase().contains('youtube')) {
-        return OsintProfile(
-          platform: 'YouTube',
-          category: 'Video & Streaming',
-          profileUrl: 'https://www.youtube.com/@$user',
-          icon: Icons.play_circle_fill_rounded,
-          brandColor: const Color(0xFFFF0000),
-          isFound: true,
-          avatarUrl: img,
-          displayName: _cleanHtml(title),
-          handle: '@$user',
-          bio: desc != null && desc.isNotEmpty ? _cleanHtml(desc) : null,
-          stats: {'Status': 'Public Channel'},
-        );
-      }
-    } catch (_) {}
+    if (cleanedTitle != null &&
+        cleanedTitle.isNotEmpty &&
+        cleanedTitle.toLowerCase() != 'youtube' &&
+        !cleanedTitle.toLowerCase().contains('404 not found') &&
+        (hasChannelCanonical || !body.contains('consent.youtube.com'))) {
+      return OsintProfile(
+        platform: 'YouTube',
+        category: 'Video & Streaming',
+        profileUrl: 'https://www.youtube.com/@$user',
+        icon: Icons.play_circle_fill_rounded,
+        brandColor: const Color(0xFFFF0000),
+        isFound: true,
+        avatarUrl: img,
+        displayName: cleanedTitle,
+        handle: '@$user',
+        bio: desc != null && desc.isNotEmpty ? _cleanHtml(desc) : null,
+        stats: {'Status': 'Public Channel'},
+      );
+    }
     return null;
   }
 
   // â”€â”€â”€ 5. Telegram Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanTelegram(String user) async {
-    try {
-      final res = await _dio.get('https://t.me/$user');
-      final body = res.data?.toString() ?? '';
-      if (body.contains('tgme_page_title') ||
-          body.contains('tgme_page_photo')) {
-        final tMatch = RegExp(
-          r'<meta property="og:title" content="([^"]+)"',
-        ).firstMatch(body);
-        final dMatch = RegExp(
-          r'<meta property="og:description" content="([^"]+)"',
-        ).firstMatch(body);
-        final iMatch = RegExp(
-          r'<meta property="og:image" content="([^"]+)"',
-        ).firstMatch(body);
+    final res = await _dio.get('https://t.me/$user');
+    final body = res.data?.toString() ?? '';
+    if (body.contains('tgme_page_title') ||
+        body.contains('tgme_page_photo')) {
+      final tMatch = RegExp(
+        r'<meta property="og:title" content="([^"]+)"',
+      ).firstMatch(body);
+      final dMatch = RegExp(
+        r'<meta property="og:description" content="([^"]+)"',
+      ).firstMatch(body);
+      final iMatch = RegExp(
+        r'<meta property="og:image" content="([^"]+)"',
+      ).firstMatch(body);
 
-        final title = tMatch?.group(1);
-        final desc = dMatch?.group(1);
-        final img = iMatch?.group(1);
+      final title = tMatch?.group(1);
+      final desc = dMatch?.group(1);
+      final img = iMatch?.group(1);
 
-        if (title != null &&
-            !title.toLowerCase().contains('telegram: contact')) {
-          return OsintProfile(
-            platform: 'Telegram',
-            category: 'Encrypted Messaging',
-            profileUrl: 'https://t.me/$user',
-            icon: Icons.send_rounded,
-            brandColor: const Color(0xFF24A1DE),
-            isFound: true,
-            displayName: _cleanHtml(title),
-            handle: '@$user',
-            bio: desc != null ? _cleanHtml(desc) : null,
-            avatarUrl: img,
-          );
-        }
+      if (title != null &&
+          !title.toLowerCase().contains('telegram: contact')) {
+        return OsintProfile(
+          platform: 'Telegram',
+          category: 'Encrypted Messaging',
+          profileUrl: 'https://t.me/$user',
+          icon: Icons.send_rounded,
+          brandColor: const Color(0xFF24A1DE),
+          isFound: true,
+          displayName: _cleanHtml(title),
+          handle: '@$user',
+          bio: desc != null ? _cleanHtml(desc) : null,
+          avatarUrl: img,
+        );
       }
-    } catch (_) {}
+    }
     return null;
   }
 
-  // â”€â”€â”€ 6. GitHub Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanGitHub(String user) async {
-    try {
-      final res = await _dio.get('https://api.github.com/users/$user');
-      if (res.statusCode == 200 && res.data is Map) {
-        final d = res.data as Map;
-        final name = d['name']?.toString() ?? d['login']?.toString() ?? user;
-        final bio = d['bio']?.toString();
-        final avatar = d['avatar_url']?.toString();
-        final followers = _formatCount(d['followers']);
-        final repos = d['public_repos']?.toString() ?? '0';
-        final createdAt = d['created_at']?.toString();
-        String? joined;
-        if (createdAt != null) {
-          try {
-            joined = DateFormat('MMM yyyy').format(DateTime.parse(createdAt));
-          } catch (_) {}
-        }
-
-        // Fetch recent repos
-        final posts = <OsintPost>[];
+    final res = await _dio.get('https://api.github.com/users/$user');
+    if (res.statusCode == 200 && res.data is Map) {
+      final d = res.data as Map;
+      final name = d['name']?.toString() ?? d['login']?.toString() ?? user;
+      final bio = d['bio']?.toString();
+      final avatar = d['avatar_url']?.toString();
+      final followers = _formatCount(d['followers']);
+      final repos = d['public_repos']?.toString() ?? '0';
+      final createdAt = d['created_at']?.toString();
+      String? joined;
+      if (createdAt != null) {
         try {
-          final repoRes = await _dio.get(
-            'https://api.github.com/users/$user/repos?sort=pushed&per_page=3',
-          );
-          if (repoRes.statusCode == 200 && repoRes.data is List) {
-            for (final r in repoRes.data as List) {
-              if (r is Map) {
-                final rName = r['name']?.toString() ?? 'Repo';
-                final rDesc = r['description']?.toString() ?? 'No description';
-                final rStars = r['stargazers_count']?.toString() ?? '0';
-                final rLang = r['language']?.toString() ?? 'Code';
-                final rUrl = r['html_url']?.toString();
-                posts.add(
-                  OsintPost(
-                    title: rName,
-                    subtitle: '$rLang â€¢ â˜… $rStars â€¢ $rDesc',
-                    url: rUrl,
-                  ),
-                );
-              }
+          joined = DateFormat('MMM yyyy').format(DateTime.parse(createdAt));
+        } catch (_) {}
+      }
+
+      // Fetch recent repos
+      final posts = <OsintPost>[];
+      try {
+        final repoRes = await _dio.get(
+          'https://api.github.com/users/$user/repos?sort=pushed&per_page=3',
+        );
+        if (repoRes.statusCode == 200 && repoRes.data is List) {
+          for (final r in repoRes.data as List) {
+            if (r is Map) {
+              final rName = r['name']?.toString() ?? 'Repo';
+              final rDesc = r['description']?.toString() ?? 'No description';
+              final rStars = r['stargazers_count']?.toString() ?? '0';
+              final rLang = r['language']?.toString() ?? 'Code';
+              final rUrl = r['html_url']?.toString();
+              posts.add(
+                OsintPost(
+                  title: rName,
+                  subtitle: '$rLang • ★ $rStars • $rDesc',
+                  url: rUrl,
+                ),
+              );
             }
           }
-        } catch (_) {}
+        }
+      } catch (_) {}
 
-        return OsintProfile(
-          platform: 'GitHub',
-          category: 'Code & Repositories',
-          profileUrl: 'https://github.com/$user',
-          icon: Icons.code_rounded,
-          brandColor: const Color(0xFF24292E),
-          isFound: true,
-          avatarUrl: avatar,
-          displayName: name,
-          handle: '@$user',
-          bio: bio,
-          createdDate: joined != null ? 'Joined $joined' : null,
-          stats: {'Followers': followers, 'Public Repos': repos},
-          recentPosts: posts,
-        );
-      }
-    } catch (_) {}
+      return OsintProfile(
+        platform: 'GitHub',
+        category: 'Code & Repositories',
+        profileUrl: 'https://github.com/$user',
+        icon: Icons.code_rounded,
+        brandColor: const Color(0xFF24292E),
+        isFound: true,
+        avatarUrl: avatar,
+        displayName: name,
+        handle: '@$user',
+        bio: bio,
+        createdDate: joined != null ? 'Joined $joined' : null,
+        stats: {'Followers': followers, 'Public Repos': repos},
+        recentPosts: posts,
+      );
+    }
     return null;
   }
 
   // â”€â”€â”€ 7. Reddit Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanReddit(String user) async {
-    try {
-      final res = await _dio.get(
-        'https://www.reddit.com/user/$user/about.json',
-        options: Options(headers: {'User-Agent': 'SafeSignal-OSINT/2.0'}),
-      );
-      if (res.statusCode == 200 &&
-          res.data is Map &&
-          res.data['data'] != null) {
-        final d = res.data['data'] as Map;
-        final name = d['name']?.toString() ?? user;
-        final karma = _formatCount(d['total_karma']);
-        final sub = d['subreddit'] as Map?;
-        final title = sub?['title']?.toString();
-        final publicDesc = sub?['public_description']?.toString();
-        String? icon = sub?['icon_img']?.toString();
-        if (icon != null && icon.contains('?')) {
-          icon = icon.split('?').first;
-        }
+    final res = await _dio.get(
+      'https://www.reddit.com/user/$user/about.json',
+      options: Options(
+        headers: {
+          'User-Agent':
+              'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122.0.0.0 Mobile Safari/537.36',
+          'Accept': 'application/json',
+        },
+      ),
+    );
+    if (res.statusCode == 200 &&
+        res.data is Map &&
+        res.data['data'] != null) {
+      final d = res.data['data'] as Map;
+      final name = d['name']?.toString() ?? user;
+      final karma = _formatCount(d['total_karma']);
+      final sub = d['subreddit'] as Map?;
+      final title = sub?['title']?.toString();
+      final publicDesc = sub?['public_description']?.toString();
+      String? icon = sub?['icon_img']?.toString();
+      if (icon != null && icon.contains('?')) {
+        icon = icon.split('?').first;
+      }
 
-        final createdUtc = d['created_utc'];
-        String? joined;
-        if (createdUtc is num) {
-          final dt = DateTime.fromMillisecondsSinceEpoch(
-            createdUtc.toInt() * 1000,
-          );
-          joined = DateFormat('MMM yyyy').format(dt);
-        }
+      final createdUtc = d['created_utc'];
+      String? joined;
+      if (createdUtc is num) {
+        final dt = DateTime.fromMillisecondsSinceEpoch(
+          createdUtc.toInt() * 1000,
+        );
+        joined = DateFormat('MMM yyyy').format(dt);
+      }
 
-        // Fetch recent submissions
-        final posts = <OsintPost>[];
-        try {
-          final postRes = await _dio.get(
-            'https://www.reddit.com/user/$user/submitted.json?limit=3',
-            options: Options(headers: {'User-Agent': 'SafeSignal-OSINT/2.0'}),
-          );
-          if (postRes.statusCode == 200 &&
-              postRes.data is Map &&
-              postRes.data['data']?['children'] != null) {
-            for (final c in postRes.data['data']['children'] as List) {
-              final p = c['data'] as Map?;
-              if (p != null) {
-                final pTitle = p['title']?.toString() ?? 'Post';
-                final pSub =
-                    p['subreddit_name_prefixed']?.toString() ?? 'r/reddit';
-                final pScore = p['score']?.toString() ?? '0';
-                final pPerma = p['permalink']?.toString();
-                posts.add(
-                  OsintPost(
-                    title: pTitle,
-                    subtitle: '$pSub â€¢ â–² $pScore upvotes',
-                    url: pPerma != null ? 'https://reddit.com$pPerma' : null,
-                  ),
-                );
-              }
+      // Fetch recent submissions
+      final posts = <OsintPost>[];
+      try {
+        final postRes = await _dio.get(
+          'https://www.reddit.com/user/$user/submitted.json?limit=3',
+          options: Options(
+            headers: {
+              'User-Agent':
+                  'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122.0.0.0 Mobile Safari/537.36',
+            },
+          ),
+        );
+        if (postRes.statusCode == 200 &&
+            postRes.data is Map &&
+            postRes.data['data']?['children'] != null) {
+          for (final c in postRes.data['data']['children'] as List) {
+            final p = c['data'] as Map?;
+            if (p != null) {
+              final pTitle = p['title']?.toString() ?? 'Post';
+              final pSub =
+                  p['subreddit_name_prefixed']?.toString() ?? 'r/reddit';
+              final pScore = p['score']?.toString() ?? '0';
+              final pPerma = p['permalink']?.toString();
+              posts.add(
+                OsintPost(
+                  title: pTitle,
+                  subtitle: '$pSub • ▲ $pScore upvotes',
+                  url: pPerma != null ? 'https://reddit.com$pPerma' : null,
+                ),
+              );
             }
           }
-        } catch (_) {}
+        }
+      } catch (_) {}
 
+      return OsintProfile(
+        platform: 'Reddit',
+        category: 'Discussions & Communities',
+        profileUrl: 'https://reddit.com/user/$user',
+        icon: Icons.forum_rounded,
+        brandColor: const Color(0xFFFF4500),
+        isFound: true,
+        avatarUrl: icon,
+        displayName: title != null && title.isNotEmpty ? title : 'u/$name',
+        handle: 'u/$name',
+        bio: publicDesc,
+        createdDate: joined != null ? 'Redditor since $joined' : null,
+        stats: {'Karma Score': karma},
+        recentPosts: posts,
+      );
+    }
+
+    if (res.statusCode == 403 || res.statusCode == 429) {
+      final htmlRes = await _dio.get('https://old.reddit.com/user/$user');
+      final body = htmlRes.data?.toString() ?? '';
+      if (htmlRes.statusCode == 200 &&
+          body.isNotEmpty &&
+          !body.toLowerCase().contains('page not found') &&
+          !body.toLowerCase().contains('nobody on reddit goes by that name')) {
         return OsintProfile(
           platform: 'Reddit',
           category: 'Discussions & Communities',
@@ -620,26 +710,28 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
           icon: Icons.forum_rounded,
           brandColor: const Color(0xFFFF4500),
           isFound: true,
-          avatarUrl: icon,
-          displayName: title != null && title.isNotEmpty ? title : 'u/$name',
-          handle: 'u/$name',
-          bio: publicDesc,
-          createdDate: joined != null ? 'Redditor since $joined' : null,
-          stats: {'Karma Score': karma},
-          recentPosts: posts,
+          displayName: 'u/$user',
+          handle: 'u/$user',
+          stats: {'Status': 'Public Profile (HTML Verified)'},
         );
       }
-    } catch (_) {}
+      if (htmlRes.statusCode == 403 || htmlRes.statusCode == 429) {
+        throw DioException(
+          requestOptions: htmlRes.requestOptions,
+          response: htmlRes,
+          type: DioExceptionType.badResponse,
+        );
+      }
+    }
     return null;
   }
 
   // â”€â”€â”€ 8. Dev.to Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanDevTo(String user) async {
-    try {
-      final res = await _dio.get(
-        'https://dev.to/api/users/by_username?url=$user',
-      );
-      if (res.statusCode == 200 && res.data is Map) {
+    final res = await _dio.get(
+      'https://dev.to/api/users/by_username?url=$user',
+    );
+    if (res.statusCode == 200 && res.data is Map) {
         final d = res.data as Map;
         final name = d['name']?.toString() ?? user;
         final bio = d['summary']?.toString();
@@ -680,121 +772,112 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
           avatarUrl: avatar,
           displayName: name,
           handle: '@$user',
-          bio: bio,
-          createdDate: joined != null ? 'Joined $joined' : null,
-          recentPosts: posts,
-        );
-      }
-    } catch (_) {}
+        bio: bio,
+        createdDate: joined != null ? 'Joined $joined' : null,
+        recentPosts: posts,
+      );
+    }
     return null;
   }
 
   // â”€â”€â”€ 9. HackerNews Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanHackerNews(String user) async {
-    try {
-      final res = await _dio.get(
-        'https://hacker-news.firebaseio.com/v0/user/$user.json',
-      );
-      if (res.statusCode == 200 && res.data is Map) {
-        final d = res.data as Map;
-        final karma = d['karma']?.toString() ?? '0';
-        final about = d['about']?.toString();
-        final created = d['created'];
-        String? joined;
-        if (created is num) {
-          final dt = DateTime.fromMillisecondsSinceEpoch(
-            created.toInt() * 1000,
-          );
-          joined = DateFormat('MMM yyyy').format(dt);
-        }
-
-        return OsintProfile(
-          platform: 'Hacker News (YC)',
-          category: 'Tech & Startups',
-          profileUrl: 'https://news.ycombinator.com/user?id=$user',
-          icon: Icons.newspaper_rounded,
-          brandColor: const Color(0xFFFF6600),
-          isFound: true,
-          displayName: user,
-          handle: 'id: $user',
-          bio: about != null ? _cleanHtml(about) : null,
-          createdDate: joined != null ? 'Member since $joined' : null,
-          stats: {'Karma Score': karma},
+    final res = await _dio.get(
+      'https://hacker-news.firebaseio.com/v0/user/$user.json',
+    );
+    if (res.statusCode == 200 && res.data is Map) {
+      final d = res.data as Map;
+      final karma = d['karma']?.toString() ?? '0';
+      final about = d['about']?.toString();
+      final created = d['created'];
+      String? joined;
+      if (created is num) {
+        final dt = DateTime.fromMillisecondsSinceEpoch(
+          created.toInt() * 1000,
         );
+        joined = DateFormat('MMM yyyy').format(dt);
       }
-    } catch (_) {}
+
+      return OsintProfile(
+        platform: 'Hacker News (YC)',
+        category: 'Tech & Startups',
+        profileUrl: 'https://news.ycombinator.com/user?id=$user',
+        icon: Icons.newspaper_rounded,
+        brandColor: const Color(0xFFFF6600),
+        isFound: true,
+        displayName: user,
+        handle: 'id: $user',
+        bio: about != null ? _cleanHtml(about) : null,
+        createdDate: joined != null ? 'Member since $joined' : null,
+        stats: {'Karma Score': karma},
+      );
+    }
     return null;
   }
 
-  // â”€â”€â”€ 10. Chess.com Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanChessCom(String user) async {
-    try {
-      final res = await _dio.get('https://api.chess.com/pub/player/$user');
-      if (res.statusCode == 200 && res.data is Map) {
-        final d = res.data as Map;
-        final name = d['name']?.toString() ?? d['username']?.toString() ?? user;
-        final avatar = d['avatar']?.toString();
-        final followers = _formatCount(d['followers']);
-        final title = d['title']?.toString();
-        final joinedSec = d['joined'];
-        String? joined;
-        if (joinedSec is num) {
-          final dt = DateTime.fromMillisecondsSinceEpoch(
-            joinedSec.toInt() * 1000,
-          );
-          joined = DateFormat('MMM yyyy').format(dt);
-        }
-
-        return OsintProfile(
-          platform: 'Chess.com',
-          category: 'Gaming & Strategy',
-          profileUrl: 'https://www.chess.com/member/$user',
-          icon: Icons.games_rounded,
-          brandColor: const Color(0xFF6DA544),
-          isFound: true,
-          avatarUrl: avatar,
-          displayName: title != null ? '[$title] $name' : name,
-          handle: '@$user',
-          createdDate: joined != null ? 'Playing since $joined' : null,
-          stats: {
-            'Followers': followers,
-            'Status': d['status']?.toString() ?? 'Active',
-          },
+    final res = await _dio.get('https://api.chess.com/pub/player/$user');
+    if (res.statusCode == 200 && res.data is Map) {
+      final d = res.data as Map;
+      final name = d['name']?.toString() ?? d['username']?.toString() ?? user;
+      final avatar = d['avatar']?.toString();
+      final followers = _formatCount(d['followers']);
+      final title = d['title']?.toString();
+      final joinedSec = d['joined'];
+      String? joined;
+      if (joinedSec is num) {
+        final dt = DateTime.fromMillisecondsSinceEpoch(
+          joinedSec.toInt() * 1000,
         );
+        joined = DateFormat('MMM yyyy').format(dt);
       }
-    } catch (_) {}
+
+      return OsintProfile(
+        platform: 'Chess.com',
+        category: 'Gaming & Strategy',
+        profileUrl: 'https://www.chess.com/member/$user',
+        icon: Icons.games_rounded,
+        brandColor: const Color(0xFF6DA544),
+        isFound: true,
+        avatarUrl: avatar,
+        displayName: title != null ? '[$title] $name' : name,
+        handle: '@$user',
+        createdDate: joined != null ? 'Playing since $joined' : null,
+        stats: {
+          'Followers': followers,
+          'Status': d['status']?.toString() ?? 'Active',
+        },
+      );
+    }
     return null;
   }
 
-  // â”€â”€â”€ 11. GitLab Recon â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   Future<OsintProfile?> _scanGitLab(String user) async {
-    try {
-      final res = await _dio.get(
-        'https://gitlab.com/api/v4/users?username=$user',
-      );
-      if (res.statusCode == 200 &&
-          res.data is List &&
-          (res.data as List).isNotEmpty) {
-        final d = (res.data as List).first as Map;
-        final name = d['name']?.toString() ?? user;
-        final avatar = d['avatar_url']?.toString();
-        final bio = d['bio']?.toString();
-        final webUrl = d['web_url']?.toString() ?? 'https://gitlab.com/$user';
+    final res = await _dio.get(
+      'https://gitlab.com/api/v4/users?username=$user',
+    );
+    if (res.statusCode == 200 &&
+        res.data is List &&
+        (res.data as List).isNotEmpty) {
+      final d = (res.data as List).first as Map;
+      final name = d['name']?.toString() ?? user;
+      final avatar = d['avatar_url']?.toString();
+      final bio = d['bio']?.toString();
+      final webUrl = d['web_url']?.toString() ?? 'https://gitlab.com/$user';
 
-        return OsintProfile(
-          platform: 'GitLab',
-          category: 'DevOps & Source Code',
-          profileUrl: webUrl,
-          icon: Icons.integration_instructions_rounded,
-          brandColor: const Color(0xFFFC6D26),
-          isFound: true,
-          avatarUrl: avatar,
-          displayName: name,
-          handle: '@$user',
-          bio: bio,
-        );
-      }
-    } catch (_) {}
+      return OsintProfile(
+        platform: 'GitLab',
+        category: 'DevOps & Source Code',
+        profileUrl: webUrl,
+        icon: Icons.integration_instructions_rounded,
+        brandColor: const Color(0xFFFC6D26),
+        isFound: true,
+        avatarUrl: avatar,
+        displayName: name,
+        handle: '@$user',
+        bio: bio,
+      );
+    }
     return null;
   }
 
@@ -1332,6 +1415,17 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
               color: isDark ? Colors.white70 : const Color(0xFF334155),
             ),
           ),
+          if (_unreachablePlatforms.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              '⚠️ ${_unreachablePlatforms.length} probe(s) unreachable/rate-limited: ${_unreachablePlatforms.join(', ')}',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: isDark ? Colors.amber.shade300 : Colors.amber.shade900,
+              ),
+            ),
+          ],
         ],
       ),
     ).animate().fadeIn().slideY(begin: 0.05);
@@ -1827,18 +1921,34 @@ class _SocialOsintScreenState extends State<SocialOsintScreen> {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.red.withValues(alpha: 0.3)),
       ),
-      child: const Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.error_outline, color: Colors.red),
-          SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              'Failed to complete OSINT scan. Check network connection and retry.',
-              style: TextStyle(
-                color: Colors.red,
-                fontWeight: FontWeight.bold,
-                fontSize: 13,
+          Row(
+            children: [
+              const Icon(Icons.wifi_off_rounded, color: Colors.red),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  _errorMessage.isNotEmpty
+                      ? _errorMessage
+                      : 'Failed to complete OSINT scan. Check network connection and retry.',
+                  style: const TextStyle(
+                    color: Colors.red,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13,
+                  ),
+                ),
               ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () => _startScan(_activeQuery),
+              icon: const Icon(Icons.refresh_rounded, size: 16),
+              label: const Text('Retry Scan'),
             ),
           ),
         ],

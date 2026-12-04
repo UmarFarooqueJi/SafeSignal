@@ -7,6 +7,7 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:installed_apps/installed_apps.dart';
 import 'package:installed_apps/app_info.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../core/services/crowd_intel_service.dart';
 
 // ─── Enums & Models ──────────────────────────────────────────────────────────
 enum _IssueCategory { apps, device, permissions }
@@ -97,61 +98,33 @@ const _storeNames = {
   'com.amazon.venezia': 'Amazon Appstore',
 };
 
-bool _isVerifiedEcosystem(String pkg) {
-  const verifiedPrefixes = [
-    'com.google.',
-    'com.android.',
-    'com.whatsapp',
-    'org.telegram.',
-    'org.thunderdog.challegram',
-    'org.signal.',
-    'com.facebook.',
-    'com.instagram.',
-    'com.microsoft.',
-    'com.truecaller',
-    'com.phonepe.',
-    'net.one97.paytm',
-    'com.paytm.',
-    'in.org.npci.upiapp',
-    'com.spotify.',
-    'com.netflix.',
-    'com.ubercab',
-    'com.olacabs',
-    'in.swiggy.',
-    'com.application.zomato',
-    'com.safesignal.',
-    'com.twitter.',
-    'com.linkedin.',
-    'com.amazon.',
-    'com.flipkart.',
-    'com.jio.',
-    'com.myairtelapp',
-    'com.airtel.',
-    'com.bsnl.',
-    'com.coloros.',
-    'com.oppo.',
-    'com.realme.',
-    'com.heytap.',
-    'com.oneplus.',
-    'com.xiaomi.',
-    'com.mi.',
-    'com.miui.',
-    'com.vivo.',
-    'com.huawei.',
-    'com.snapchat.',
-    'com.discord',
-    'org.mozilla.',
-    'com.opera.',
-    'com.brave.',
-    'com.adobe.',
-    'com.sbi.',
-    'com.hdfc.',
-    'com.icici.',
-    'com.axis.',
-    'in.co.bankofbaroda',
-  ];
-  final pLower = pkg.toLowerCase();
-  return verifiedPrefixes.any((prefix) => pLower.startsWith(prefix));
+// Exact known official Play Store / OEM packages — NEVER trust broad wildcard
+// prefixes (`com.sbi.*`, `com.whatsapp.*`) which fake sideloaded trojans can spoof.
+const _verifiedOfficialPackages = {
+  'com.whatsapp',
+  'com.whatsapp.w4b',
+  'org.telegram.messenger',
+  'org.signal.securesms',
+  'com.google.android.gm',
+  'com.google.android.youtube',
+  'com.google.android.apps.nbu.paisa.user',
+  'com.phonepe.app',
+  'net.one97.paytm',
+  'in.org.npci.upiapp',
+  'com.sbi.lotusintouch',
+  'com.sbi.SBIFreedomPlus',
+  'com.snapwork.hdfc',
+  'com.csam.icici.bank.imobile',
+  'com.axis.mobile',
+  'com.truecaller',
+  'com.safesignal.safesignal',
+};
+
+bool _isVerifiedEcosystem(String pkg, String installer) {
+  final isOfficialStore = _storeNames.containsKey(installer) ||
+      installer == 'com.android.vending';
+  // Require BOTH an exact official package ID AND a verified app-store installer
+  return isOfficialStore && _verifiedOfficialPackages.contains(pkg);
 }
 
 // ─── Citizen Lab & Stalkerware IOCs ──────────────────────────────────────────
@@ -542,6 +515,8 @@ class _DeviceAuditScreenState extends State<DeviceAuditScreen>
       _updateStage(5, 82);
       Map<String, List<String>> appPermMap = {};
       Set<String> sideloadedPkgs = {};
+      await CrowdIntelService().init();
+      final appInstallerMap = <String, String>{};
       try {
         final rawApps = await _scannerChannel.invokeMethod<List<dynamic>>(
           'getInstalledApps',
@@ -550,6 +525,7 @@ class _DeviceAuditScreenState extends State<DeviceAuditScreen>
           for (final raw in rawApps) {
             if (raw is Map) {
               final pkg = raw['package']?.toString() ?? '';
+              if (pkg == 'com.safesignal.safesignal') continue;
               final perms =
                   (raw['permissions'] as List?)
                       ?.map((e) => e.toString().toUpperCase())
@@ -557,11 +533,10 @@ class _DeviceAuditScreenState extends State<DeviceAuditScreen>
                   [];
               appPermMap[pkg] = perms;
               final installer = raw['installer']?.toString() ?? '';
+              appInstallerMap[pkg] = installer;
               final isStore = _storeNames.containsKey(installer);
               if (!isStore && installer != 'com.android.vending') {
-                if (!_isVerifiedEcosystem(pkg)) {
-                  sideloadedPkgs.add(pkg);
-                }
+                sideloadedPkgs.add(pkg);
               }
             }
           }
@@ -646,21 +621,25 @@ class _DeviceAuditScreenState extends State<DeviceAuditScreen>
         }
       } catch (_) {}
 
-      // Identify Risky Apps (Strict zero false-positive doctrine)
+      // Identify Risky Apps (Strict zero false-positive doctrine — NO prefix immunity bypass)
+      final crowdIntel = CrowdIntelService();
       final riskyApps = allApps.where((app) {
         final pkgLower = app.packageName.toLowerCase();
         final nameLower = app.name.toLowerCase();
 
-        // 1. Direct Stalkerware Signatures (Citizen Lab / Amnesty International)
+        // 1. Direct Stalkerware & Bundled RAT/Threat IOC Signatures
         final matchesStalker = _stalkerSignatures.any(
           (k) => pkgLower.contains(k) || nameLower.contains(k),
         );
-        if (matchesStalker) return true;
+        if (matchesStalker || crowdIntel.isKnownThreat(app.packageName)) {
+          return true;
+        }
 
-        // 2. Verified ecosystems are never flagged as malware
-        if (_isVerifiedEcosystem(app.packageName)) return false;
+        // 2. Exact verified Play/OEM packages skip permission heuristics only when store-installed
+        final installer = appInstallerMap[app.packageName] ?? '';
+        if (_isVerifiedEcosystem(app.packageName, installer)) return false;
 
-        // 3. Untrusted sideloaded APK with dangerous permissions combination
+        // 3. Sideloaded APK with dangerous permissions combination
         final isSideloaded = sideloadedPkgs.contains(app.packageName);
         final perms = appPermMap[app.packageName] ?? [];
         final hasDangerous = perms.any(
@@ -741,8 +720,17 @@ class _DeviceAuditScreenState extends State<DeviceAuditScreen>
       }
       score = score.clamp(15, 100);
 
-      // Save/Load 7-day Score History in SharedPreferences
+      // Save/Load 7-day Score History and Latest Telemetry Snapshot for Home Dashboard
       List<int> history = await _loadOrInitScoreHistory(score);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt('last_device_audit_score', score);
+        await prefs.setInt('last_device_audit_threats', riskyApps.length);
+        await prefs.setString(
+          'last_device_audit_at',
+          DateTime.now().toIso8601String(),
+        );
+      } catch (_) {}
 
       // Stage 7: Build Action Center Issues
       _updateStage(7, 100);

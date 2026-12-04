@@ -48,8 +48,13 @@ class _CallShieldScreenState extends State<CallShieldScreen>
   bool _isScreeningActive = false;
   bool _blockTrai = true;
   bool _blockInternational = false;
+  bool _blockUnknown = false;
+  bool _blockUnverified = false;
   bool _isLoading = true;
   List<_BlockedCall> _blockedCalls = [];
+  List<String> _blacklist = [];
+  List<String> _whitelist = [];
+  final TextEditingController _numberController = TextEditingController();
 
   @override
   void initState() {
@@ -60,6 +65,7 @@ class _CallShieldScreenState extends State<CallShieldScreen>
 
   @override
   void dispose() {
+    _numberController.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -77,6 +83,9 @@ class _CallShieldScreenState extends State<CallShieldScreen>
           await _channel.invokeMethod<bool>('isCallScreeningActive') ?? false;
       final settings = await _channel.invokeMapMethod<String, dynamic>(
         'getCallShieldSettings',
+      );
+      final customLists = await _channel.invokeMapMethod<String, dynamic>(
+        'getCustomCallLists',
       );
       final logJson =
           await _channel.invokeMethod<String>('getBlockedCalls') ?? '[]';
@@ -98,6 +107,16 @@ class _CallShieldScreenState extends State<CallShieldScreen>
             _blockTrai = settings['blockTrai'] as bool? ?? true;
             _blockInternational =
                 settings['blockInternational'] as bool? ?? false;
+            _blockUnknown = settings['blockUnknown'] as bool? ?? false;
+            _blockUnverified = settings['blockUnverified'] as bool? ?? false;
+          }
+          if (customLists != null) {
+            _blacklist = List<String>.from(
+              customLists['blacklist'] as List? ?? const [],
+            );
+            _whitelist = List<String>.from(
+              customLists['whitelist'] as List? ?? const [],
+            );
           }
           _blockedCalls = logs;
           _isLoading = false;
@@ -127,18 +146,35 @@ class _CallShieldScreenState extends State<CallShieldScreen>
   Future<void> _updateSetting({
     bool? blockTrai,
     bool? blockInternational,
+    bool? blockUnknown,
+    bool? blockUnverified,
   }) async {
     HapticFeedback.selectionClick();
     setState(() {
       if (blockTrai != null) _blockTrai = blockTrai;
       if (blockInternational != null) _blockInternational = blockInternational;
+      if (blockUnknown != null) _blockUnknown = blockUnknown;
+      if (blockUnverified != null) _blockUnverified = blockUnverified;
     });
 
     try {
       await _channel.invokeMethod('updateCallShieldSettings', {
         'blockTrai': _blockTrai,
         'blockInternational': _blockInternational,
+        'blockUnknown': _blockUnknown,
+        'blockUnverified': _blockUnverified,
       });
+    } catch (_) {}
+  }
+
+  Future<void> _modifyCustomList(String method, String number) async {
+    final trimmed = number.trim();
+    if (trimmed.isEmpty) return;
+    HapticFeedback.selectionClick();
+    try {
+      await _channel.invokeMethod(method, {'number': trimmed});
+      _numberController.clear();
+      await _loadState();
     } catch (_) {}
   }
 
@@ -349,7 +385,7 @@ class _CallShieldScreenState extends State<CallShieldScreen>
                             onChanged: (val) => _updateSetting(blockTrai: val),
                             activeThumbColor: const Color(0xFF10B981),
                             title: Text(
-                              'Block TRAI 140/160 Telemarketers',
+                              'Block TRAI 140 Telemarketers',
                               style: TextStyle(
                                 fontSize: 14,
                                 fontWeight: FontWeight.w700,
@@ -357,7 +393,7 @@ class _CallShieldScreenState extends State<CallShieldScreen>
                               ),
                             ),
                             subtitle: Text(
-                              'Auto-drops commercial advertising and telemarketing prefixes registered with TRAI.',
+                              'Auto-drops 140xxxxxxx promotional callers while keeping TRAI 160x RBI/bank verified lines open.',
                               style: TextStyle(fontSize: 11.5, color: textSub),
                             ),
                             secondary: Container(
@@ -408,6 +444,206 @@ class _CallShieldScreenState extends State<CallShieldScreen>
                               ),
                             ),
                           ),
+                          Divider(height: 1, color: borderCol),
+                          SwitchListTile(
+                            value: _blockUnknown,
+                            onChanged: (val) =>
+                                _updateSetting(blockUnknown: val),
+                            activeThumbColor: const Color(0xFF10B981),
+                            title: Text(
+                              'Block Private / Withheld Caller ID',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                color: textMain,
+                              ),
+                            ),
+                            subtitle: Text(
+                              'Rejects hidden, restricted, or empty caller presentation numbers before ringing.',
+                              style: TextStyle(fontSize: 11.5, color: textSub),
+                            ),
+                            secondary: Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: const Color(
+                                  0xFFF59E0B,
+                                ).withValues(alpha: 0.1),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: const Icon(
+                                Icons.visibility_off_outlined,
+                                color: Color(0xFFF59E0B),
+                                size: 22,
+                              ),
+                            ),
+                          ),
+                          Divider(height: 1, color: borderCol),
+                          SwitchListTile(
+                            value: _blockUnverified,
+                            onChanged: (val) =>
+                                _updateSetting(blockUnverified: val),
+                            activeThumbColor: const Color(0xFF10B981),
+                            title: Text(
+                              'Block Failed STIR/SHAKEN Spoofs',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                color: textMain,
+                              ),
+                            ),
+                            subtitle: Text(
+                              'Drops calls whose carrier attestation explicitly failed verification (Android 11+).',
+                              style: TextStyle(fontSize: 11.5, color: textSub),
+                            ),
+                            secondary: Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: const Color(
+                                  0xFF8B5CF6,
+                                ).withValues(alpha: 0.1),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: const Icon(
+                                Icons.gpp_bad_outlined,
+                                color: Color(0xFF8B5CF6),
+                                size: 22,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 24),
+
+                    // ── Custom Blocklist & Trusted Whitelist ──
+                    Text(
+                      'CUSTOM BLOCKLIST & WHITELIST',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w900,
+                        color: textSub,
+                        letterSpacing: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: cardBg,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: borderCol),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: _numberController,
+                                  keyboardType: TextInputType.phone,
+                                  style: TextStyle(fontSize: 13, color: textMain),
+                                  decoration: InputDecoration(
+                                    hintText: '+91XXXXXXXXXX or prefix',
+                                    hintStyle: TextStyle(fontSize: 12, color: textSub),
+                                    isDense: true,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 10,
+                                    ),
+                                    border: OutlineInputBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                      borderSide: BorderSide(color: borderCol),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              TextButton.icon(
+                                onPressed: () => _modifyCustomList(
+                                  'addBlockedNumber',
+                                  _numberController.text,
+                                ),
+                                icon: const Icon(Icons.block, size: 16, color: Color(0xFFEF4444)),
+                                label: const Text(
+                                  'Block',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFFEF4444),
+                                  ),
+                                ),
+                              ),
+                              TextButton.icon(
+                                onPressed: () => _modifyCustomList(
+                                  'addWhitelistedNumber',
+                                  _numberController.text,
+                                ),
+                                icon: const Icon(Icons.check_circle_outline, size: 16, color: Color(0xFF10B981)),
+                                label: const Text(
+                                  'Allow',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFF10B981),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (_blacklist.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Text(
+                              'Blocked Numbers (${_blacklist.length})',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: textSub,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: _blacklist
+                                  .map(
+                                    (n) => Chip(
+                                      label: Text(n, style: const TextStyle(fontSize: 11)),
+                                      deleteIcon: const Icon(Icons.close, size: 14),
+                                      onDeleted: () => _modifyCustomList('removeBlockedNumber', n),
+                                      backgroundColor: const Color(0xFFEF4444).withValues(alpha: 0.12),
+                                    ),
+                                  )
+                                  .toList(),
+                            ),
+                          ],
+                          if (_whitelist.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Text(
+                              'Trusted Numbers (${_whitelist.length})',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: textSub,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: _whitelist
+                                  .map(
+                                    (n) => Chip(
+                                      label: Text(n, style: const TextStyle(fontSize: 11)),
+                                      deleteIcon: const Icon(Icons.close, size: 14),
+                                      onDeleted: () => _modifyCustomList('removeWhitelistedNumber', n),
+                                      backgroundColor: const Color(0xFF10B981).withValues(alpha: 0.12),
+                                    ),
+                                  )
+                                  .toList(),
+                            ),
+                          ],
                         ],
                       ),
                     ),

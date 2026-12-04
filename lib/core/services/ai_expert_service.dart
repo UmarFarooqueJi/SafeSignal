@@ -8,7 +8,7 @@
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import '../constants.dart';
+import 'api_config_service.dart';
 
 /// Specialized AI Expert Service
 /// Each tool gets its own domain-expert AI with a hyper-focused system prompt.
@@ -101,55 +101,67 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
     final fullSystem =
         '$systemPrompt\n\n$langInstruction\n\nFormat your response as plain text with bullet points (use • symbol). Max 5 bullets. Be concise.';
 
-    // 1. Try user-configured OpenRouter if valid key present
-    if (AppConstants.openRouterApiKey.isNotEmpty &&
-        !AppConstants.openRouterApiKey.contains('your-')) {
-      try {
-        return await _callOpenRouter(fullSystem, context);
-      } catch (e) {
-        debugPrint('[AiExpert] OpenRouter failed: $e, trying DeepSeek...');
-      }
-    }
+    final cfg = ApiConfigService();
+    await cfg.init();
 
-    // 2. Try user-configured DeepSeek if valid key present
-    if (AppConstants.deepSeekApiKey.isNotEmpty &&
-        !AppConstants.deepSeekApiKey.contains('your-')) {
-      try {
-        return await _callDeepSeek(fullSystem, context);
-      } catch (e) {
-        debugPrint('[AiExpert] DeepSeek failed: $e, trying Grok...');
+    if (cfg.hybridAiEnabled) {
+      // 1. Try Gemini 2.0 Flash if configured
+      final geminiKey = cfg.getKeySync(ApiProviderIds.gemini);
+      if (geminiKey.isNotEmpty && !geminiKey.contains('your-')) {
+        try {
+          return await _callGemini(fullSystem, context, apiKey: geminiKey);
+        } catch (e) {
+          debugPrint('[AiExpert] Gemini failed: $e, trying OpenRouter...');
+        }
       }
-    }
 
-    // 3. Try user-configured Grok if valid key present
-    if (AppConstants.grokApiKey.isNotEmpty &&
-        !AppConstants.grokApiKey.contains('your-')) {
-      try {
-        return await _callGrok(fullSystem, context);
-      } catch (e) {
-        debugPrint('[AiExpert] Grok failed: $e, trying Gemini...');
+      // 2. Try user-configured OpenRouter if valid key present
+      final openRouterKey = cfg.getKeySync(ApiProviderIds.openRouter);
+      if (openRouterKey.isNotEmpty && !openRouterKey.contains('your-')) {
+        try {
+          return await _callOpenRouter(fullSystem, context, apiKey: openRouterKey);
+        } catch (e) {
+          debugPrint('[AiExpert] OpenRouter failed: $e, trying DeepSeek...');
+        }
       }
-    }
 
-    // 4. Try user-configured Gemini if valid key present
-    if (AppConstants.geminiApiKey.isNotEmpty &&
-        !AppConstants.geminiApiKey.contains('your-')) {
-      try {
-        return await _callGemini(fullSystem, context);
-      } catch (e) {
-        debugPrint('[AiExpert] Gemini failed: $e');
+      // 3. Try user-configured DeepSeek if valid key present
+      final deepSeekKey = cfg.getKeySync(ApiProviderIds.deepSeek);
+      if (deepSeekKey.isNotEmpty && !deepSeekKey.contains('your-')) {
+        try {
+          return await _callDeepSeek(fullSystem, context, apiKey: deepSeekKey);
+        } catch (e) {
+          debugPrint('[AiExpert] DeepSeek failed: $e, trying Grok...');
+        }
       }
-    }
 
-    // 5. Cloudflare Workers AI (High-speed serverless Llama 3.1)
-    if (AppConstants.cloudflareAccountId.isNotEmpty &&
-        AppConstants.cloudflareAiToken.isNotEmpty &&
-        !AppConstants.cloudflareAccountId.contains('your-') &&
-        !AppConstants.cloudflareAiToken.contains('your-')) {
-      try {
-        return await _callCloudflareWorkersAI(fullSystem, context);
-      } catch (e) {
-        debugPrint('[AiExpert] Cloudflare Workers AI failed: $e');
+      // 4. Try user-configured Grok if valid key present
+      final grokKey = cfg.getKeySync(ApiProviderIds.grok);
+      if (grokKey.isNotEmpty && !grokKey.contains('your-')) {
+        try {
+          return await _callGrok(fullSystem, context, apiKey: grokKey);
+        } catch (e) {
+          debugPrint('[AiExpert] Grok failed: $e, trying Cloudflare...');
+        }
+      }
+
+      // 5. Cloudflare Workers AI (High-speed serverless Llama 3.1)
+      final cfAccount = cfg.getKeySync(ApiProviderIds.cloudflareAccount);
+      final cfToken = cfg.getKeySync(ApiProviderIds.cloudflareToken);
+      if (cfAccount.isNotEmpty &&
+          cfToken.isNotEmpty &&
+          !cfAccount.contains('your-') &&
+          !cfToken.contains('your-')) {
+        try {
+          return await _callCloudflareWorkersAI(
+            fullSystem,
+            context,
+            cfAccount: cfAccount,
+            cfToken: cfToken,
+          );
+        } catch (e) {
+          debugPrint('[AiExpert] Cloudflare Workers AI failed: $e');
+        }
       }
     }
 
@@ -161,10 +173,10 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
 
   Future<String> _callCloudflareWorkersAI(
     String systemPrompt,
-    String userContent,
-  ) async {
-    final cfAccount = AppConstants.cloudflareAccountId;
-    final cfToken = AppConstants.cloudflareAiToken;
+    String userContent, {
+    required String cfAccount,
+    required String cfToken,
+  }) async {
     const model = '@cf/meta/llama-3.1-8b-instruct';
 
     final response = await _dio.post(
@@ -199,14 +211,15 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
 
   Future<String> _callOpenRouter(
     String systemPrompt,
-    String userContent,
-  ) async {
+    String userContent, {
+    required String apiKey,
+  }) async {
     final response = await _dio.post(
       'https://openrouter.ai/api/v1/chat/completions',
       options: Options(
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${AppConstants.openRouterApiKey}',
+          'Authorization': 'Bearer $apiKey',
           'HTTP-Referer': 'https://github.com/UmarFarooqueJi/SafeSignal',
           'X-Title': 'SafeSignal',
         },
@@ -228,13 +241,17 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
 
   // ─── DeepSeek API Call ─────────────────────────────────────────────────────
 
-  Future<String> _callDeepSeek(String systemPrompt, String userContent) async {
+  Future<String> _callDeepSeek(
+    String systemPrompt,
+    String userContent, {
+    required String apiKey,
+  }) async {
     final response = await _dio.post(
       'https://api.deepseek.com/chat/completions',
       options: Options(
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${AppConstants.deepSeekApiKey}',
+          'Authorization': 'Bearer $apiKey',
         },
         sendTimeout: const Duration(seconds: 20),
         receiveTimeout: const Duration(seconds: 20),
@@ -254,13 +271,17 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
 
   // ─── Grok API Call ─────────────────────────────────────────────────────────
 
-  Future<String> _callGrok(String systemPrompt, String userContent) async {
+  Future<String> _callGrok(
+    String systemPrompt,
+    String userContent, {
+    required String apiKey,
+  }) async {
     final response = await _dio.post(
       'https://api.x.ai/v1/chat/completions',
       options: Options(
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${AppConstants.grokApiKey}',
+          'Authorization': 'Bearer $apiKey',
         },
         sendTimeout: const Duration(seconds: 20),
         receiveTimeout: const Duration(seconds: 20),
@@ -280,10 +301,14 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
 
   // ─── Gemini API Call ───────────────────────────────────────────────────────
 
-  Future<String> _callGemini(String systemPrompt, String userContent) async {
+  Future<String> _callGemini(
+    String systemPrompt,
+    String userContent, {
+    required String apiKey,
+  }) async {
     final response = await _dio.post(
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
-      queryParameters: {'key': AppConstants.geminiApiKey},
+      queryParameters: {'key': apiKey},
       data: {
         'system_instruction': {
           'parts': [
@@ -319,13 +344,33 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
     final lower = context.toLowerCase();
     final isHi = language == 'hi';
 
+    // Extract concrete indicators from the actual scan context for non-generic advice
+    final urlMatches = RegExp(
+      r'https?://[^\s,]+',
+      caseSensitive: false,
+    ).allMatches(context).map((m) => m.group(0)!).toSet().take(2).toList();
+    final scoreMatch = RegExp(
+      r'(?:score|risk)[:=\s]+(\d{1,3})',
+      caseSensitive: false,
+    ).firstMatch(context);
+    final extractedScore = scoreMatch != null ? int.tryParse(scoreMatch.group(1)!) : null;
+    final scoreNote = extractedScore != null
+        ? (isHi ? ' (Measured Risk Score: $extractedScore/100)' : ' (Measured Risk Score: $extractedScore/100)')
+        : '';
+    final urlNote = urlMatches.isNotEmpty
+        ? (isHi
+            ? '\n• Observed Target: ${urlMatches.join(", ")}'
+            : '\n• Observed Target: ${urlMatches.join(", ")}')
+        : '';
+
     switch (domain) {
       case 'url':
         final isDangerous =
             lower.contains('dangerous') ||
             lower.contains('unsafe') ||
             lower.contains('scam') ||
-            lower.contains('phishing');
+            lower.contains('phishing') ||
+            (extractedScore != null && extractedScore >= 65);
         final isImpersonation =
             lower.contains('impersonat') ||
             lower.contains('deceptive') ||
@@ -340,28 +385,106 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
             lower.contains('safe');
 
         if (isDropper) {
-          return isHi
-              ? '• CRITICAL ALERT: Is URL se seedha executable APK ya mobile malware download ho raha hai.\n• Ye Android banking trojan ya stalkerware ho sakta hai jo SMS aur OTP chura sakta hai.\n• Is file ko bilkul install mat karein; browser download cancel karein.\n• Kisi bhi unverified third-party link se app download na karein.'
-              : '• CRITICAL ALERT: This URL directly serves an executable payload or APK dropper.\n• High probability of Android banking trojans or spyware capable of exfiltrating SMS and OTPs.\n• Cancel the download immediately; do NOT open or sideload this package.\n• Only install verified applications from official app stores.';
+          return (isHi
+                  ? '• CRITICAL ALERT$scoreNote: Is URL se seedha executable APK ya mobile malware download ho raha hai.\n• Ye Android banking trojan ya stalkerware ho sakta hai jo SMS aur OTP chura sakta hai.\n• Is file ko bilkul install mat karein; browser download cancel karein.\n• Kisi bhi unverified third-party link se app download na karein.'
+                  : '• CRITICAL ALERT$scoreNote: This URL directly serves an executable payload or APK dropper.\n• High probability of Android banking trojans or spyware capable of exfiltrating SMS and OTPs.\n• Cancel the download immediately; do NOT open or sideload this package.\n• Only install verified applications from official app stores.') +
+              urlNote;
         }
         if (isImpersonation) {
-          return isHi
-              ? '• DECEPTIVE BRAND SPOOFING: Ye website kisi popular bank ya sarkari agency ki nakal kar rahi hai.\n• Official domain name match nahi karta; visual deception aur homograph tactics use kiye gaye hain.\n• Is link par koi bhi NetBanking password, debit card details ya Aadhaar/PAN mat daalein.\n• Turant official authentic portal par jaakar verify karein.'
-              : '• DECEPTIVE BRAND IMPERSONATION: This domain is spoofing a recognized financial or government portal.\n• The host syntax deviates from registered institutional endpoints via deceptive lookalikes.\n• Never input NetBanking credentials, card PINs, or identity numbers on this page.\n• Verify directly via the official authorized institution domain.';
+          return (isHi
+                  ? '• DECEPTIVE BRAND SPOOFING$scoreNote: Ye website kisi popular bank ya sarkari agency ki nakal kar rahi hai.\n• Official domain name match nahi karta; visual deception aur homograph tactics use kiye gaye hain.\n• Is link par koi bhi NetBanking password, debit card details ya Aadhaar/PAN mat daalein.\n• Turant official authentic portal par jaakar verify karein.'
+                  : '• DECEPTIVE BRAND IMPERSONATION$scoreNote: This domain is spoofing a recognized financial or government portal.\n• The host syntax deviates from registered institutional endpoints via deceptive lookalikes.\n• Never input NetBanking credentials, card PINs, or identity numbers on this page.\n• Verify directly via the official authorized institution domain.') +
+              urlNote;
         }
         if (isDangerous) {
-          return isHi
-              ? '• HIGH THREAT DETECTED: Is domain ka security audit fail ho chuka hai.\n• Phishing patterns, unverified SSL transport, ya disposable high-risk TLD paya gaya hai.\n• Ye link financial credential chori ya malicious redirection ke liye use ho raha hai.\n• Is link ko turant band karein aur kisi ko forward na karein.'
-              : '• HIGH THREAT DETECTED: This domain failed forensic security integrity audits.\n• Matched suspicious phishing keywords, missing TLS encryption, or high-abuse disposable TLDs.\n• Likely engineered for credential harvesting or deceptive redirects.\n• Discontinue navigation immediately and do not enter personal data.';
+          return (isHi
+                  ? '• HIGH THREAT DETECTED$scoreNote: Is domain ka security audit fail ho chuka hai.\n• Phishing patterns, unverified SSL transport, ya disposable high-risk TLD paya gaya hai.\n• Ye link financial credential chori ya malicious redirection ke liye use ho raha hai.\n• Is link ko turant band karein aur kisi ko forward na karein.'
+                  : '• HIGH THREAT DETECTED$scoreNote: This domain failed forensic security integrity audits.\n• Matched suspicious phishing keywords, missing TLS encryption, or high-abuse disposable TLDs.\n• Likely engineered for credential harvesting or deceptive redirects.\n• Discontinue navigation immediately and do not enter personal data.') +
+              urlNote;
         }
         if (isVerified) {
+          return (isHi
+                  ? '• VERIFIED SAFE DOMAIN$scoreNote: Ye domain official institutional registry mein authenticated hai.\n• Valid SSL/TLS handshake aur active legitimate DNS infrastructure verify hua hai.\n• Normal browsing ke liye safe hai; hamesha browser address bar mein lock icon zaroor dekhein.'
+                  : '• VERIFIED LEGITIMATE HOST$scoreNote: Recognized in SafeSignal\'s authenticated institutional registry.\n• Valid SSL/TLS certificates and genuine corporate DNS infrastructure confirmed.\n• Safe for ordinary access; always verify the secure lock indicator in your browser.') +
+              urlNote;
+        }
+        return (isHi
+                ? '• CAUTION / UNVERIFIED HOST$scoreNote: Ye domain kisi official allowlist mein authenticated nahi hai.\n• Unknown domain age ya neutral infrastructure signals hain.\n• Kisi bhi form ya login page par sensitive financial data bharne se pehle savdhan rahein.'
+                : '• CAUTION / UNVERIFIED HOST$scoreNote: This domain is not present in verified institutional registries.\n• Neutral infrastructure with unverified reputation.\n• Exercise caution before submitting personal, banking, or sensitive identity details.') +
+            urlNote;
+
+      case 'sms':
+        final hasDigitalArrest = lower.contains('digital arrest') ||
+            lower.contains('cbi') ||
+            lower.contains('cybercrime') ||
+            lower.contains('customs');
+        final hasApkDropper = lower.contains('.apk') || lower.contains('challan') || lower.contains('pm kisan');
+        final hasKyc = lower.contains('kyc') || lower.contains('pan') || lower.contains('suspended') || lower.contains('disconnected');
+        if (hasDigitalArrest) {
           return isHi
-              ? '• VERIFIED SAFE DOMAIN: Ye domain official institutional registry mein authenticated hai.\n• Valid SSL/TLS handshake aur active legitimate DNS infrastructure verify hua hai.\n• Normal browsing ke liye safe hai; hamesha browser address bar mein lock icon zaroor dekhein.'
-              : '• VERIFIED LEGITIMATE HOST: Recognized in SafeSignal\'s authenticated institutional registry.\n• Valid SSL/TLS certificates and genuine corporate DNS infrastructure confirmed.\n• Safe for ordinary access; always verify the secure lock indicator in your browser.';
+              ? '• DIGITAL ARREST SCAM$scoreNote: Indian Law Enforcement (Police/CBI/ED/TRAI) kabhi SMS/WhatsApp video call par "Digital Arrest" ya paise ki maang nahi karta.\n• Turant call/chat kaatein aur 1930 par cybercrime report karein.'
+              : '• DIGITAL ARREST SCAM$scoreNote: Law enforcement never issues arrest warrants or demands escrow transfers over SMS/calls.\n• Cease contact immediately and report the sender to Helpline 1930.';
+        }
+        if (hasApkDropper) {
+          return (isHi
+                  ? '• APK DROPPER LURE$scoreNote: Is SMS mein fake challan ya sarkari yojana ke naam par malicious Android APK install karwane ki koshish hai.\n• Is file ko bilkul install na karein — ye OTP aur banking apps control kar sakti hai.'
+                  : '• APK DROPPER LURE$scoreNote: Attempts to deliver a rogue .apk package disguised as e-Challan or official updates.\n• Do not download or grant "Install Unknown Apps" permission.') +
+              urlNote;
+        }
+        if (hasKyc) {
+          return (isHi
+                  ? '• URGENCY KYC / BILL SCAM$scoreNote: Account band ya bijli katne ki dhamki dekar fake link par login details maangi ja rahi hain.\n• Apne bank ke official app mein jaakar status check karein.'
+                  : '• URGENCY KYC / UTILITY PHISHING$scoreNote: Uses artificial suspension deadlines to trick users into credential theft.\n• Verify account status solely inside your official bank or utility app.') +
+              urlNote;
+        }
+        return (isHi
+                ? '• SMS FORENSIC SUMMARY$scoreNote: Sender identity aur message urgency patterns ki jaanch complete.\n• Agar message personal mobile number (+91 9/8/7/6...) se bank banke aaya hai toh wo 100% fraud hai.'
+                : '• SMS FORENSIC SUMMARY$scoreNote: Evaluated TRAI sender class, urgency tokens, and embedded links.\n• Genuine bank alerts originate from 6-character TRAI headers, never 10-digit personal numbers.') +
+            urlNote;
+
+      case 'device':
+        final hasRoot = lower.contains('root') || lower.contains('su ') || lower.contains('selinux');
+        final hasA11y = lower.contains('accessibility') || lower.contains('overlay') || lower.contains('trojan');
+        final hasAdb = lower.contains('adb') || lower.contains('developer');
+        final findingsList = <String>[];
+        if (hasRoot) {
+          findingsList.add(isHi
+              ? '• ROOT / SELINUX COMPROMISE: System sandbox weakened hai — banking aur UPI apps par tampering risk hai.'
+              : '• ROOT / SELINUX EXPOSURE: Kernel/SELinux integrity degraded — app sandboxing can be bypassed by privileged processes.');
+        }
+        if (hasA11y) {
+          findingsList.add(isHi
+              ? '• ACCESSIBILITY / OVERLAY VECTOR: Non-system apps ke paas active screen read ya floating window access hai — Settings mein jakar unused services disable karein.'
+              : '• ACCESSIBILITY / OVERLAY VECTOR: Third-party apps hold active Accessibility or Screen Overlay grants capable of intercepting UPI PINs — revoke unnecessary grants in Android Settings.');
+        }
+        if (hasAdb) {
+          findingsList.add(isHi
+              ? '• USB DEBUGGING (ADB) ACTIVE: Physical USB cable se device data aur shell access kiya ja sakta hai — testing ke alawa ADB off rakhein.'
+              : '• USB DEBUGGING (ADB) ACTIVE: Developer ADB allows physical host shell/backup access — disable USB Debugging when not actively developing.');
+        }
+        if (findingsList.isEmpty) {
+          findingsList.add(isHi
+              ? '• DEVICE POSTURE HEALTHY$scoreNote: Koi root kit, active ADB, ya non-system accessibility abuser detect nahi hua.'
+              : '• DEVICE POSTURE HEALTHY$scoreNote: No root indicators, unapproved accessibility listeners, or critical OS exposures detected.');
+        }
+        return findingsList.join('\n');
+
+      case 'phone':
+        final isTrai = lower.contains('140') || lower.contains('telemarket');
+        final isIntl = lower.contains('international') || lower.contains('+92') || lower.contains('+234') || lower.contains('voip');
+        if (isTrai) {
+          return isHi
+              ? '• TRAI 140 PROMOTIONAL CALLER: Ye registered promotional telemarketer range hai — Call Shield se auto-block enable karein.'
+              : '• TRAI 140 PROMOTIONAL RANGE: Identified as registered promotional telemarketing traffic; Call Shield auto-reject recommended.';
+        }
+        if (isIntl) {
+          return isHi
+              ? '• HIGH-RISK INTERNATIONAL SPOOFING: Foreign ISD/VoIP prefix se WhatsApp/call scam ya Digital Arrest fraud ka threat.'
+              : '• HIGH-RISK INTERNATIONAL PREFIX: Unsolicited foreign VoIP prefix commonly abused in impersonation and Digital Arrest scams; do not share OTPs or KYC.';
         }
         return isHi
-            ? '• CAUTION / UNVERIFIED HOST: Ye domain kisi official allowlist mein authenticated nahi hai.\n• Unknown domain age ya neutral infrastructure signals hain.\n• Kisi bhi form ya login page par sensitive financial data bharne se pehle savdhan rahein.'
-            : '• CAUTION / UNVERIFIED HOST: This domain is not present in verified institutional registries.\n• Neutral infrastructure with unverified reputation.\n• Exercise caution before submitting personal, banking, or sensitive identity details.';
+            ? '• CALL METADATA TELEMETRY: Unverified number par personal details, AnyDesk/TeamViewer code, ya UPI PIN kabhi share na karein.'
+            : '• CALL METADATA TELEMETRY: Never disclose OTPs, install remote-support apps, or confirm banking PINs to unverified callers.';
 
       case 'wifi':
         final isOpen =
@@ -422,9 +545,11 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
             : '• APP AUDIT REPORT: Permissions conform to standard operational baseline.\n• Review periodic permission grants and revoke SMS/accessibility from unneeded apps.';
 
       case 'breach':
+        final breachMatch = RegExp(r'(\d+)\s*(?:data\s+)?breach', caseSensitive: false).firstMatch(context);
+        final breachPrefix = breachMatch != null ? ' (${breachMatch.group(1)} exposed breaches)' : '';
         return isHi
-            ? '• DATA BREACH RECOVERY: Aapka email public ya dark-web breach dump mein darj hai.\n• Turant apna primary password change karein aur complex unique password use karein.\n• Tamam banking aur email accounts par Two-Factor Authentication (2FA) enable karein.\n• Kisi bhi achanak aane wale verification SMS ya call par vishwas na karein.'
-            : '• DATA BREACH RECOVERY: Credentials associated with this email were detected in breach databases.\n• Immediately rotate your master password; never reuse passwords across services.\n• Enforce Two-Factor Authentication (2FA / Authenticator App) across all critical accounts.\n• Remain vigilant against targeted spear-phishing and credential stuffing attempts.';
+            ? '• DATA BREACH RECOVERY$breachPrefix: Aapka email public ya dark-web breach dump mein darj hai.\n• Turant apna primary password change karein aur complex unique password use karein.\n• Tamam banking aur email accounts par Two-Factor Authentication (2FA) enable karein.\n• Kisi bhi achanak aane wale verification SMS ya call par vishwas na karein.'
+            : '• DATA BREACH RECOVERY$breachPrefix: Credentials associated with this email were detected in breach databases.\n• Immediately rotate your master password; never reuse passwords across services.\n• Enforce Two-Factor Authentication (2FA / Authenticator App) across all critical accounts.\n• Remain vigilant against targeted spear-phishing and credential stuffing attempts.';
 
       case 'upi':
         return isHi
@@ -432,9 +557,10 @@ When analyzing a phone number telemetry report, explain in 3-4 bullets:
             : '• UPI PAYMENT SECURITY: UPI PIN is strictly required for DEBITING funds, never for receiving money.\n• Any request asking for your PIN to "receive a refund, cashback, or reward" is 100% fraud.\n• Decline unknown collect requests immediately in your UPI application.\n• Report unauthorized transactions within 24 hours to 1930 and your bank for payment freeze.';
 
       default:
-        return isHi
-            ? '• ON-DEVICE CYBER DEFENSE: SafeSignal ne data ka local forensic analysis poora kiya.\n• Kisi bhi suspicious link, OTP ya payment request par bina jaanch vishwas na karein.\n• National Cyber Crime Helpline: 1930 (24x7 Free Citizen Helpline).'
-            : '• ON-DEVICE CYBER DEFENSE: Forensic parameters analyzed via SafeSignal on-device rules.\n• Never transfer funds or disclose one-time passwords under urgent duress.\n• National Cyber Crime Helpline: 1930 (Official Indian Citizen Support).';
+        return (isHi
+                ? '• ON-DEVICE CYBER DEFENSE$scoreNote: SafeSignal ne data ka local forensic analysis poora kiya.\n• Kisi bhi suspicious link, OTP ya payment request par bina jaanch vishwas na karein.\n• National Cyber Crime Helpline: 1930 (24x7 Free Citizen Helpline).'
+                : '• ON-DEVICE CYBER DEFENSE$scoreNote: Forensic parameters analyzed via SafeSignal on-device rules.\n• Never transfer funds or disclose one-time passwords under urgent duress.\n• National Cyber Crime Helpline: 1930 (Official Indian Citizen Support).') +
+            urlNote;
     }
   }
 }

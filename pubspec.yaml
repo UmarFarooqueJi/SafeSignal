@@ -79,6 +79,7 @@ flutter:
 
   assets:
     - assets/images/
+    - assets/threat_db/
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/services/link_guard_service.dart';
 
 // ─── Color Palette ────────────────────────────────────────────────────────────
@@ -818,12 +819,12 @@ class _DeviceSecuredCardState extends State<_DeviceSecuredCard>
 
   int _statusIndex = 0;
   Timer? _statusTimer;
-
-  static const List<String> _statusMessages = [
-    'Active Protection',
-    'Integrity 100%',
-    '0 Threats Found',
-    'All Shields Armed',
+  int? _lastAuditScore;
+  int _lastThreatCount = 0;
+  bool _isRooted = false;
+  List<String> _statusMessages = const [
+    'On-Device Shields Monitoring',
+    'Tap Audit for Live Scan',
   ];
 
   @override
@@ -835,13 +836,73 @@ class _DeviceSecuredCardState extends State<_DeviceSecuredCard>
     )..repeat(reverse: true);
     _pulseAnim = CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut);
 
+    _loadLivePosture();
     _statusTimer = Timer.periodic(const Duration(milliseconds: 3200), (timer) {
-      if (mounted) {
+      if (mounted && _statusMessages.isNotEmpty) {
         setState(() {
           _statusIndex = (_statusIndex + 1) % _statusMessages.length;
         });
       }
     });
+  }
+
+  Future<void> _loadLivePosture() async {
+    final msgs = <String>[];
+    int? auditScore;
+    int threats = 0;
+    bool rooted = false;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      auditScore = prefs.getInt('last_device_audit_score');
+      threats = prefs.getInt('last_device_audit_threats') ?? 0;
+      if (auditScore != null) {
+        msgs.add('Audit Integrity: $auditScore%');
+        msgs.add(
+          threats > 0
+              ? '$threats Risky Apps Detected'
+              : '0 Risky Apps (Last Audit)',
+        );
+      } else {
+        msgs.add('No Audit Yet — Tap to Scan');
+      }
+    } catch (_) {}
+
+    try {
+      const channel = MethodChannel('safesignal/device');
+      final telemetry = await channel.invokeMapMethod<String, dynamic>(
+        'getShieldTelemetry',
+      );
+      if (telemetry != null) {
+        final callActive = telemetry['callScreeningActive'] == true;
+        final notifActive = telemetry['notificationListenerActive'] == true;
+        final overlayActive = telemetry['canDrawOverlays'] == true;
+        rooted = telemetry['isRooted'] == true;
+        final a11yAbusers =
+            (telemetry['nonSystemAccessibilityCount'] as num?)?.toInt() ?? 0;
+        final armedCount =
+            (callActive ? 1 : 0) +
+            (notifActive ? 1 : 0) +
+            (overlayActive ? 1 : 0);
+        msgs.add('$armedCount/3 Native Shields Armed');
+        if (rooted) msgs.add('Warning: Rooted Environment');
+        if (a11yAbusers > 0) msgs.add('$a11yAbusers Non-System Accessibility');
+      }
+    } catch (_) {}
+
+    if (msgs.isEmpty) {
+      msgs.add('Offline Protection Ready');
+    }
+
+    if (mounted) {
+      setState(() {
+        _lastAuditScore = auditScore;
+        _lastThreatCount = threats;
+        _isRooted = rooted;
+        _statusMessages = msgs;
+        _statusIndex = 0;
+      });
+    }
   }
 
   @override
@@ -1011,33 +1072,51 @@ class _DeviceSecuredCardState extends State<_DeviceSecuredCard>
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              // Title with verified badge
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      'Device Secured',
-                                      style: TextStyle(
-                                        color: isDark
-                                            ? Colors.white
-                                            : _kTextMain,
-                                        fontSize: 16,
-                                        fontWeight: FontWeight.w900,
-                                        letterSpacing: -0.3,
+                                // Title with verified or caution badge
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        (_isRooted ||
+                                                _lastThreatCount > 0 ||
+                                                (_lastAuditScore != null &&
+                                                    _lastAuditScore! < 70))
+                                            ? 'Attention Needed'
+                                            : (_lastAuditScore == null
+                                                  ? 'Protection Active'
+                                                  : 'Device Secured'),
+                                        style: TextStyle(
+                                          color: isDark
+                                              ? Colors.white
+                                              : _kTextMain,
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w900,
+                                          letterSpacing: -0.3,
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
                                       ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
                                     ),
-                                  ),
-                                  const SizedBox(width: 5),
-                                  const Icon(
-                                    Icons.verified_rounded,
-                                    color: Color(0xFF10B981),
-                                    size: 16,
-                                  ),
-                                ],
-                              ),
+                                    const SizedBox(width: 5),
+                                    Icon(
+                                      (_isRooted ||
+                                              _lastThreatCount > 0 ||
+                                              (_lastAuditScore != null &&
+                                                  _lastAuditScore! < 70))
+                                          ? Icons.gpp_maybe_rounded
+                                          : Icons.verified_rounded,
+                                      color:
+                                          (_isRooted ||
+                                              _lastThreatCount > 0 ||
+                                              (_lastAuditScore != null &&
+                                                  _lastAuditScore! < 70))
+                                          ? const Color(0xFFF59E0B)
+                                          : const Color(0xFF10B981),
+                                      size: 16,
+                                    ),
+                                  ],
+                                ),
 
                               const SizedBox(height: 5),
 

@@ -87,27 +87,30 @@ class _OtpGuardScreenState extends State<OtpGuardScreen> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fg = isDark ? Colors.white : const Color(0xFF0F172A);
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF1F5F9),
+      backgroundColor: isDark
+          ? const Color(0xFF080C14)
+          : const Color(0xFFF1F5F9),
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         surfaceTintColor: Colors.transparent,
-        title: const Text(
+        title: Text(
           'SIM & OTP Forwarding Shield',
           style: TextStyle(
             fontWeight: FontWeight.w900,
             fontSize: 20,
-            color: Color(0xFF0F172A),
+            color: fg,
             letterSpacing: -0.5,
           ),
         ),
         centerTitle: true,
         leading: IconButton(
-          icon: const Icon(
+          icon: Icon(
             Icons.arrow_back_ios_new,
-            color: Color(0xFF0F172A),
+            color: fg,
             size: 20,
           ),
           onPressed: () => context.pop(),

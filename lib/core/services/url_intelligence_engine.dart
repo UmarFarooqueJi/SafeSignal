@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:dio/dio.dart';
+import 'api_config_service.dart';
 import 'virus_total_service.dart';
 
 /// Verdict tier for URL security analysis
@@ -1884,10 +1885,10 @@ class UrlIntelligenceEngine {
 
     try {
       final dnsFutures = await Future.wait([
-        _queryDoh(domain, 'A'),
-        _queryDoh(domain, 'MX'),
-        _queryDoh(domain, 'NS'),
-        _queryDoh('_dmarc.$domain', 'TXT'),
+        _queryDoh(domain, 'A', customDio: customDio),
+        _queryDoh(domain, 'MX', customDio: customDio),
+        _queryDoh(domain, 'NS', customDio: customDio),
+        _queryDoh('_dmarc.$domain', 'TXT', customDio: customDio),
       ]);
 
       aRecords = dnsFutures[0];
@@ -1945,6 +1946,195 @@ class UrlIntelligenceEngine {
       }
     } catch (_) {
       // Offline or DoH blocked
+    }
+
+    // ─── 11.5 LIVE URLHAUS + GOOGLE SAFE BROWSING v4 + RDAP DOMAIN AGE ───────
+    bool isUrlhausThreat = false;
+    bool isSafeBrowsingThreat = false;
+    await ApiConfigService().init();
+    final canQueryExternalFeeds =
+        ApiConfigService().liveThreatFeedsEnabled &&
+        !isSsrfHost &&
+        !isAllowlisted &&
+        (aRecords.isNotEmpty || customDio != null);
+
+    if (canQueryExternalFeeds) {
+      final client = customDio ?? _dio;
+      final gsbKey = ApiConfigService().getKeySync(
+        ApiProviderIds.googleSafeBrowsing,
+      );
+
+      final intelFutures = await Future.wait<Response<dynamic>?>([
+        // 1. URLhaus active malware/phishing distribution database (zero-key)
+        client
+            .post<dynamic>(
+              'https://urlhaus-api.abuse.ch/v1/url/',
+              data: 'url=${Uri.encodeComponent(rawUrl)}',
+              options: Options(
+                contentType: 'application/x-www-form-urlencoded',
+                sendTimeout: const Duration(seconds: 3),
+                receiveTimeout: const Duration(seconds: 3),
+                validateStatus: (s) => s != null && s < 500,
+              ),
+            )
+            .then<Response<dynamic>?>((r) => r)
+            .catchError((_) => null),
+        // 2. RDAP live domain registration age lookup (zero-key, follows registry 302 redirects)
+        client
+            .get<dynamic>(
+              'https://rdap.org/domain/$baseDomain',
+              options: Options(
+                headers: {'Accept': 'application/rdap+json, application/json'},
+                followRedirects: true,
+                maxRedirects: 5,
+                sendTimeout: const Duration(seconds: 5),
+                receiveTimeout: const Duration(seconds: 6),
+                validateStatus: (s) => s != null && s < 500,
+              ),
+            )
+            .then<Response<dynamic>?>((r) => r)
+            .catchError((_) => null),
+        // 3. Google Safe Browsing v4 API (when key configured in BYOK Vault)
+        if (gsbKey.isNotEmpty)
+          client
+              .post<dynamic>(
+                'https://safebrowsing.googleapis.com/v4/threatMatches:find?key=$gsbKey',
+                data: {
+                  'client': {'clientId': 'safesignal', 'clientVersion': '1.4'},
+                  'threatInfo': {
+                    'threatTypes': [
+                      'MALWARE',
+                      'SOCIAL_ENGINEERING',
+                      'UNWANTED_SOFTWARE',
+                      'POTENTIALLY_HARMFUL_APPLICATION',
+                    ],
+                    'platformTypes': ['ANY_PLATFORM', 'ANDROID'],
+                    'threatEntryTypes': ['URL'],
+                    'threatEntries': [
+                      {'url': rawUrl},
+                    ],
+                  },
+                },
+                options: Options(
+                  sendTimeout: const Duration(seconds: 3),
+                  receiveTimeout: const Duration(seconds: 3),
+                  validateStatus: (s) => s != null && s < 500,
+                ),
+              )
+              .then<Response<dynamic>?>((r) => r)
+              .catchError((_) => null)
+        else
+          Future<Response<dynamic>?>.value(null),
+      ]);
+
+      // Parse URLhaus
+      final uhResp = intelFutures[0];
+      if (uhResp is Response &&
+          uhResp.statusCode == 200 &&
+          uhResp.data is Map) {
+        final qs = uhResp.data['query_status']?.toString() ?? '';
+        if (qs == 'is_threat') {
+          isUrlhausThreat = true;
+          riskScore += 90;
+          final threatTag = uhResp.data['threat']?.toString() ?? 'malware';
+          domainChecks.insert(
+            0,
+            DomainCheckItem(
+              'URLhaus DB Threat Intel',
+              false,
+              'CRITICAL: URL actively indexed in abuse.ch URLhaus ($threatTag).',
+            ),
+          );
+        } else {
+          domainChecks.add(
+            DomainCheckItem(
+              'URLhaus DB Threat Intel',
+              true,
+              'Clean — not listed in abuse.ch URLhaus active feed.',
+            ),
+          );
+        }
+      }
+
+      // Parse RDAP Domain Age
+      final rdapResp = intelFutures[1];
+      if (rdapResp is Response &&
+          rdapResp.statusCode == 200 &&
+          rdapResp.data is Map &&
+          rdapResp.data['events'] is List) {
+        DateTime? regDate;
+        for (final ev in (rdapResp.data['events'] as List)) {
+          if (ev is Map) {
+            final action = (ev['eventAction'] ?? '').toString().toLowerCase();
+            if (action == 'registration' || action == 'created') {
+              regDate = DateTime.tryParse(ev['eventDate']?.toString() ?? '');
+              if (regDate != null) break;
+            }
+          }
+        }
+        if (regDate != null) {
+          final daysOld = DateTime.now().toUtc().difference(regDate.toUtc()).inDays;
+          if (daysOld >= 0 && daysOld < 30) {
+            riskScore += 35;
+            domainChecks.insert(
+              0,
+              DomainCheckItem(
+                'RDAP Domain Age',
+                false,
+                'Newly registered domain ($daysOld days old) — common disposable phishing tactic.',
+              ),
+            );
+          } else if (daysOld >= 30 && daysOld < 180) {
+            riskScore += 10;
+            domainChecks.add(
+              DomainCheckItem(
+                'RDAP Domain Age',
+                null,
+                'Relatively new domain ($daysOld days old).',
+              ),
+            );
+          } else if (daysOld >= 180) {
+            domainChecks.add(
+              DomainCheckItem(
+                'RDAP Domain Age',
+                true,
+                'Established registration ($daysOld days old).',
+              ),
+            );
+          }
+        }
+      }
+
+      // Parse Google Safe Browsing v4
+      final gsbResp = intelFutures[2];
+      if (gsbResp is Response &&
+          gsbResp.statusCode == 200 &&
+          gsbResp.data is Map &&
+          gsbResp.data['matches'] is List &&
+          (gsbResp.data['matches'] as List).isNotEmpty) {
+        isSafeBrowsingThreat = true;
+        riskScore += 92;
+        final matchType =
+            ((gsbResp.data['matches'] as List).first as Map)['threatType']
+                ?.toString() ??
+            'SOCIAL_ENGINEERING';
+        domainChecks.insert(
+          0,
+          DomainCheckItem(
+            'Google Safe Browsing v4',
+            false,
+            'CRITICAL: Flagged by Google Safe Browsing ($matchType).',
+          ),
+        );
+      } else if (gsbResp is Response && gsbResp.statusCode == 200) {
+        domainChecks.add(
+          DomainCheckItem(
+            'Google Safe Browsing v4',
+            true,
+            'No Google Safe Browsing malware/phishing matches found.',
+          ),
+        );
+      }
     }
 
     // ─── 12. GENUINE TLS ENCRYPTION PROBE ────────────────────────────────────
@@ -2068,6 +2258,8 @@ class UrlIntelligenceEngine {
         isHomograph ||
         isCloudPhish ||
         securityDnsRes.isBlocked ||
+        isUrlhausThreat ||
+        isSafeBrowsingThreat ||
         (vtRes?.isMalicious ?? false) ||
         uri.userInfo.isNotEmpty ||
         (redirectAnalysis.hasRedirect && redirectAnalysis.isExternal);
@@ -2105,6 +2297,8 @@ class UrlIntelligenceEngine {
               isHomograph ||
               isCloudPhish ||
               securityDnsRes.isBlocked ||
+              isUrlhausThreat ||
+              isSafeBrowsingThreat ||
               (vtRes?.isMalicious ?? false) ||
               redirectAnalysis.isTargetDropper)
           ? UrlRiskLevel.knownMalicious
@@ -2126,6 +2320,12 @@ class UrlIntelligenceEngine {
     } else if (vtRes?.isMalicious == true) {
       riskExplanation =
           'VirusTotal threat match: ${vtRes!.malicious} security vendor(s) flagged this destination.';
+    } else if (isSafeBrowsingThreat) {
+      riskExplanation =
+          'Google Safe Browsing v4 flagged this URL as malicious or phishing.';
+    } else if (isUrlhausThreat) {
+      riskExplanation =
+          'abuse.ch URLhaus confirmed this URL distributes active malware or phishing.';
     } else if (securityDnsRes.isBlocked) {
       riskExplanation = 'Security threat intelligence feed blocked this domain.';
     } else if (isCloudPhish) {
@@ -2180,6 +2380,16 @@ class UrlIntelligenceEngine {
       threatCategoryBadge = 'GLOBAL THREAT FEEDS MATCH (${vtRes!.malicious} ENGINES)';
       threatForensicDetails =
           'Multiple security vendors (${vtRes.flaggedVendors.take(3).join(', ')}) have classified this destination as active phishing, malware dropper, or fraudulent infrastructure.';
+    } else if (isSafeBrowsingThreat) {
+      threatType = MalwareThreatType.phishingScam;
+      threatCategoryBadge = 'GOOGLE SAFE BROWSING THREAT MATCH';
+      threatForensicDetails =
+          'Google Safe Browsing v4 classified this destination as active malware, social engineering, or potentially harmful application distribution.';
+    } else if (isUrlhausThreat) {
+      threatType = MalwareThreatType.bankingTrojan;
+      threatCategoryBadge = 'ABUSE.CH URLHAUS MALWARE HOST';
+      threatForensicDetails =
+          'URL is actively indexed in abuse.ch URLhaus threat feed as malicious payload or phishing distribution infrastructure.';
     } else if (securityDnsRes.isBlocked) {
       threatType = MalwareThreatType.phishingScam;
       threatCategoryBadge = 'SECURITY THREAT RADAR (MALWARE/PHISHING)';
@@ -2305,31 +2515,44 @@ class UrlIntelligenceEngine {
     );
   }
 
-  /// Private DNS-over-HTTPS resolver (Cloudflare 1.1.1.1)
+  /// Private DNS-over-HTTPS resolver (Cloudflare 1.1.1.1 with Google DoH fallback)
   /// Only resolves domain names, zero URL query paths or user telemetry leaked
-  static Future<List<String>> _queryDoh(String host, String type) async {
-    try {
-      final res = await _dio.get(
-        'https://cloudflare-dns.com/dns-query',
-        queryParameters: {'name': host, 'type': type},
-        options: Options(
-          headers: {'accept': 'application/dns-json'},
-          receiveTimeout: const Duration(seconds: 3),
-        ),
-      );
+  static Future<List<String>> _queryDoh(
+    String host,
+    String type, {
+    Dio? customDio,
+  }) async {
+    final client = customDio ?? _dio;
+    final endpoints = [
+      ('https://cloudflare-dns.com/dns-query', {'accept': 'application/dns-json'}),
+      ('https://dns.google/resolve', {'Accept': 'application/json'}),
+    ];
+    for (final (url, headers) in endpoints) {
+      try {
+        final res = await client.get(
+          url,
+          queryParameters: {'name': host, 'type': type},
+          options: Options(
+            headers: headers,
+            sendTimeout: const Duration(seconds: 4),
+            receiveTimeout: const Duration(seconds: 4),
+          ),
+        );
 
-      if (res.statusCode == 200 &&
-          res.data is Map &&
-          res.data['Answer'] is List) {
-        final answers = res.data['Answer'] as List;
-        return answers
-            .map(
-              (ans) => ans['data']?.toString().replaceAll('"', '').trim() ?? '',
-            )
-            .where((s) => s.isNotEmpty)
-            .toList();
-      }
-    } catch (_) {}
+        if (res.statusCode == 200 &&
+            res.data is Map &&
+            res.data['Answer'] is List) {
+          final answers = res.data['Answer'] as List;
+          final parsed = answers
+              .map(
+                (ans) => ans['data']?.toString().replaceAll('"', '').trim() ?? '',
+              )
+              .where((s) => s.isNotEmpty)
+              .toList();
+          if (parsed.isNotEmpty) return parsed;
+        }
+      } catch (_) {}
+    }
     return const [];
   }
 }

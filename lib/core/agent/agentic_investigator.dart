@@ -318,7 +318,40 @@ class AgenticInvestigator {
   }
 
   List<String> _extractUpi(String text) {
-    final upiRegex = RegExp(r'\b[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}\b');
-    return upiRegex.allMatches(text).map((m) => m.group(0)!).toSet().toList();
+    final results = <String>{};
+
+    // 1. Explicit upi:// URI payee address (pa=)
+    final paRegex = RegExp(
+      r'upi://[^\s]*[?&]pa=([a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64})',
+      caseSensitive: false,
+    );
+    for (final m in paRegex.allMatches(text)) {
+      final vpa = m.group(1);
+      if (vpa != null && vpa.isNotEmpty) results.add(vpa);
+    }
+
+    // 2. Standalone VPA: must NOT be followed by a dot (prevents user@gmail.com -> user@gmail)
+    // and must match known Indian UPI PSP handles
+    const knownUpiHandles = {
+      'oksbi', 'okhdfcbank', 'okicici', 'okaxis',
+      'ybl', 'ibl', 'axl',
+      'paytm', 'ptyes', 'ptaxis', 'pthdfc', 'ptsbi',
+      'icici', 'sbi', 'hdfcbank', 'axisbank', 'kotak',
+      'indus', 'yesbank', 'upi', 'barodampay', 'federal', 'fbl',
+      'jio', 'airtel', 'apl', 'rapl',
+      'waaxis', 'wahdfcbank', 'waicici', 'wasbi',
+      'naviaxis', 'superyes', 'pingpay', 'postbank', 'freecharge',
+    };
+    final vpaRegex = RegExp(
+      r'\b([a-zA-Z0-9.\-_]{2,256})@([a-zA-Z]{2,64})\b(?!\.)',
+    );
+    for (final m in vpaRegex.allMatches(text)) {
+      final handle = m.group(2)!.toLowerCase();
+      if (knownUpiHandles.contains(handle)) {
+        results.add(m.group(0)!);
+      }
+    }
+
+    return results.toList();
   }
 }

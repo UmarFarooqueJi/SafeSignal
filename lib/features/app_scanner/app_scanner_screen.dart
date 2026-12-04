@@ -4,6 +4,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import '../../core/widgets/arc_gauge.dart';
 import '../../core/services/app_risk_engine.dart';
+import '../../core/services/api_config_service.dart';
+import '../../core/services/crowd_intel_service.dart';
+import '../../core/services/virus_total_service.dart';
 export '../../core/services/app_risk_engine.dart';
 
 class AppScannerScreen extends StatefulWidget {
@@ -591,7 +594,9 @@ class _AppCardState extends State<_AppCard> {
       _vtResult = null;
     });
 
-    await Future.delayed(const Duration(milliseconds: 250));
+    await CrowdIntelService().init();
+    await ApiConfigService().init();
+    final isKnownIoc = CrowdIntelService().isKnownThreat(widget.app.package);
     final dangerousPerms = widget.app.permissions
         .where(
           (p) =>
@@ -602,18 +607,46 @@ class _AppCardState extends State<_AppCard> {
         )
         .length;
 
+    // Pure SHA-256 hash lookup (never uploads APK file)
+    String? apkSha256;
+    FileHashIntelResult? cloudHashRes;
+    if (!widget.app.isSystem && ApiConfigService().liveThreatFeedsEnabled) {
+      try {
+        apkSha256 = await const MethodChannel(
+          'com.safesignal/app_scanner',
+        ).invokeMethod<String>('getAppHash', {'package': widget.app.package});
+        if (apkSha256 != null && apkSha256.length == 64) {
+          cloudHashRes = await VirusTotalService.queryFileHash(apkSha256);
+        }
+      } catch (_) {}
+    }
+
+    if (!mounted) return;
+    final shortHash = (apkSha256 != null && apkSha256.length >= 12)
+        ? ' [SHA256: ${apkSha256.substring(0, 12)}...]'
+        : '';
+
     setState(() {
       _vtScanning = false;
-      if (widget.app.isSystem) {
+      if (cloudHashRes != null && cloudHashRes.malicious) {
+        _vtResult = '${cloudHashRes.summary}$shortHash';
+      } else if (isKnownIoc) {
+        _vtResult =
+            'CRITICAL THREAT INTEL: Matched Stalkerware / Remote-Access IOC.$shortHash';
+      } else if (widget.app.isSystem) {
         _vtResult = 'Verified System Package: Signed by OEM/Platform.';
+      } else if (cloudHashRes != null && cloudHashRes.found) {
+        _vtResult = '${cloudHashRes.summary}$shortHash';
+      } else if (dangerousPerms >= 2) {
+        _vtResult =
+            'Heuristic Flag: $dangerousPerms high-risk permissions stacked${cloudHashRes != null ? " (${cloudHashRes.summary})" : ""}.$shortHash';
+      } else if (cloudHashRes != null) {
+        _vtResult = '${cloudHashRes.summary}$shortHash';
       } else if (widget.app.riskLevel == RiskLevel.safe) {
         _vtResult =
             'On-Device Audit: Verified Clean (Zero intrusive permissions).';
-      } else if (dangerousPerms >= 2) {
-        _vtResult =
-            'Heuristic Flag: $dangerousPerms high-risk sensor permissions stacked.';
       } else {
-        _vtResult = 'On-Device Audit: Package verified locally.';
+        _vtResult = 'On-Device Audit: Package verified locally.$shortHash';
       }
     });
   }
@@ -967,9 +1000,9 @@ class _AppCardState extends State<_AppCard> {
                               Expanded(
                                 child: Text(
                                   _vtScanning
-                                      ? 'Analyzing On-Device Heuristics...'
+                                      ? 'Computing APK SHA-256 & Checking Malware Feeds...'
                                       : (_vtResult ??
-                                            'Run On-Device Security Audit'),
+                                            'Verify APK Hash & Security Feeds'),
                                   style: TextStyle(
                                     fontSize: 13,
                                     fontWeight: FontWeight.w700,

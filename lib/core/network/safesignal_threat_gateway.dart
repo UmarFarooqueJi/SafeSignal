@@ -11,7 +11,7 @@
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import '../constants.dart';
+import '../services/api_config_service.dart';
 
 /// Result of a full domain trace (DNS, RDAP, URLhaus)
 class DomainTraceResult {
@@ -99,9 +99,6 @@ class SafeSignalThreatGateway {
       _client
           .get('https://rdap.org/domain/$domain')
           .catchError((_) => Response(requestOptions: RequestOptions())),
-      _client
-          .get('https://api.iplocation.net/?ip=$domain&json=1')
-          .catchError((_) => Response(requestOptions: RequestOptions())),
       dohClient
           .get('https://cloudflare-dns.com/dns-query?name=$domain&type=A')
           .catchError((_) => Response(requestOptions: RequestOptions())),
@@ -117,6 +114,33 @@ class SafeSignalThreatGateway {
           )
           .catchError((_) => Response(requestOptions: RequestOptions())),
     ]);
+
+    List<dynamic> extractAnswers(Response r) {
+      try {
+        if (r.data is Map) return (r.data['Answer'] as List?) ?? [];
+      } catch (_) {}
+      return [];
+    }
+
+    final dnsA = extractAnswers(results[1]);
+    final ipv4Regex = RegExp(r'^\d{1,3}(\.\d{1,3}){3}$');
+    final resolvedIp = dnsA
+        .map((a) => (a is Map ? (a['data'] ?? '').toString().trim() : ''))
+        .firstWhere((ip) => ipv4Regex.hasMatch(ip), orElse: () => '');
+
+    Map<String, dynamic> geoData = {};
+    if (resolvedIp.isNotEmpty) {
+      try {
+        final geoRes = await _client.get(
+          'https://api.iplocation.net/?ip=$resolvedIp&json=1',
+        );
+        if (geoRes.data is Map<String, dynamic>) {
+          geoData = geoRes.data as Map<String, dynamic>;
+        } else if (geoRes.data is Map) {
+          geoData = Map<String, dynamic>.from(geoRes.data as Map);
+        }
+      } catch (_) {}
+    }
 
     bool urlhausMalicious = false;
     String urlhausStatus = 'clean';
@@ -138,24 +162,15 @@ class SafeSignalThreatGateway {
       debugPrint('[ThreatGateway] URLhaus check skipped: $e');
     }
 
-    List<dynamic> extractAnswers(Response r) {
-      try {
-        if (r.data is Map) return (r.data['Answer'] as List?) ?? [];
-      } catch (_) {}
-      return [];
-    }
-
     return DomainTraceResult(
       rdapData: results[0].data is Map
           ? results[0].data as Map<String, dynamic>
           : {},
-      geoData: results[1].data is Map
-          ? results[1].data as Map<String, dynamic>
-          : {},
-      dnsA: extractAnswers(results[2]),
-      dnsMx: extractAnswers(results[3]),
-      dnsNs: extractAnswers(results[4]),
-      dnsDmarc: extractAnswers(results[5]),
+      geoData: geoData,
+      dnsA: dnsA,
+      dnsMx: extractAnswers(results[2]),
+      dnsNs: extractAnswers(results[3]),
+      dnsDmarc: extractAnswers(results[4]),
       urlhausMalicious: urlhausMalicious,
       urlhausStatus: urlhausStatus,
     );
@@ -163,7 +178,7 @@ class SafeSignalThreatGateway {
 
   /// Query Google Safe Browsing for phishing/malware
   Future<bool> queryGoogleSafeBrowsing(String url) async {
-    final key = AppConstants.googleSafeBrowsingApiKey;
+    final key = await ApiConfigService().getKey(ApiProviderIds.googleSafeBrowsing);
     if (key.isEmpty) return false;
     try {
       final res = await _client.post(
@@ -196,7 +211,7 @@ class SafeSignalThreatGateway {
 
   /// Query VirusTotal for domain reputation
   Future<Map<String, dynamic>> queryVirusTotal(String domain) async {
-    final key = AppConstants.virusTotalApiKey;
+    final key = await ApiConfigService().getKey(ApiProviderIds.virusTotal);
     if (key.isEmpty) return {};
     try {
       final res = await _client.get(

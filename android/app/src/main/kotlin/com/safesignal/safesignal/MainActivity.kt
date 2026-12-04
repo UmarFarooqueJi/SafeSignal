@@ -20,11 +20,13 @@ import android.os.Build
 import android.provider.Settings
 import android.telephony.TelephonyManager
 import android.app.ActivityManager
+import android.app.AppOpsManager
 import android.app.KeyguardManager
 import android.app.admin.DevicePolicyManager
 import android.app.role.RoleManager
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.view.accessibility.AccessibilityManager
+import android.os.Process
 import android.os.StatFs
 import android.os.Environment
 import java.io.File
@@ -423,6 +425,60 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(HashMap<String, Any>())
                     }
                 }
+                "isRooted" -> {
+                    result.success(checkRootIndicators())
+                }
+                "isDeviceOwner" -> {
+                    val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+                    result.success(dpm?.isDeviceOwnerApp(packageName) == true)
+                }
+                "getHardwareSummary" -> {
+                    val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    val memInfo = ActivityManager.MemoryInfo()
+                    am?.getMemoryInfo(memInfo)
+                    val totalRamMb = (memInfo.totalMem / (1024 * 1024)).toInt()
+                    result.success(mapOf(
+                        "manufacturer" to Build.MANUFACTURER,
+                        "model" to Build.MODEL,
+                        "brand" to Build.BRAND,
+                        "device" to Build.DEVICE,
+                        "board" to Build.BOARD,
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                        "release" to Build.VERSION.RELEASE,
+                        "totalRamMb" to totalRamMb,
+                        "abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"),
+                        "isEmulator" to isEmulatorDevice()
+                    ))
+                }
+                "getShieldTelemetry" -> {
+                    val callScreeningActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val rm = getSystemService(Context.ROLE_SERVICE) as? RoleManager
+                        rm?.isRoleHeld(RoleManager.ROLE_CALL_SCREENING) == true
+                    } else {
+                        false
+                    }
+                    val enabledListeners = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
+                    val notificationListenerActive = enabledListeners.contains(packageName)
+                    val canDrawOverlays = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        Settings.canDrawOverlays(this)
+                    } else {
+                        true
+                    }
+                    val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                    val nonSystemA11yCount = (am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK) ?: emptyList())
+                        .count {
+                            val p = it.resolveInfo.serviceInfo.packageName
+                            p != packageName && !isSystemPackage(p)
+                        }
+                    result.success(mapOf(
+                        "callScreeningActive" to callScreeningActive,
+                        "notificationListenerActive" to notificationListenerActive,
+                        "canDrawOverlays" to canDrawOverlays,
+                        "nonSystemAccessibilityCount" to nonSystemA11yCount,
+                        "isRooted" to checkRootIndicators(),
+                        "isDeviceOwner" to ((getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager)?.isDeviceOwnerApp(packageName) == true)
+                    ))
+                }
                 else -> result.notImplemented()
             }
         }
@@ -476,7 +532,8 @@ class MainActivity : FlutterFragmentActivity() {
                     val map = mapOf(
                         "blockTrai" to prefs.getBoolean("block_trai", true),
                         "blockInternational" to prefs.getBoolean("block_international", false),
-                        "blockUnknown" to prefs.getBoolean("block_unknown", false)
+                        "blockUnknown" to prefs.getBoolean("block_unknown", false),
+                        "blockUnverified" to prefs.getBoolean("block_unverified", false)
                     )
                     result.success(map)
                 }
@@ -486,7 +543,60 @@ class MainActivity : FlutterFragmentActivity() {
                     call.argument<Boolean>("blockTrai")?.let { editor.putBoolean("block_trai", it) }
                     call.argument<Boolean>("blockInternational")?.let { editor.putBoolean("block_international", it) }
                     call.argument<Boolean>("blockUnknown")?.let { editor.putBoolean("block_unknown", it) }
+                    call.argument<Boolean>("blockUnverified")?.let { editor.putBoolean("block_unverified", it) }
                     editor.apply()
+                    result.success(true)
+                }
+                "getCustomCallLists" -> {
+                    val prefs = getSharedPreferences("safesignal_call_shield", Context.MODE_PRIVATE)
+                    val blacklist = prefs.getStringSet("custom_blacklist", emptySet())?.toList()?.sorted() ?: emptyList()
+                    val whitelist = prefs.getStringSet("custom_whitelist", emptySet())?.toList()?.sorted() ?: emptyList()
+                    result.success(mapOf("blacklist" to blacklist, "whitelist" to whitelist))
+                }
+                "addBlockedNumber" -> {
+                    val raw = call.argument<String>("number") ?: ""
+                    val clean = raw.replace("[^0-9+]".toRegex(), "")
+                    if (clean.length < 3) {
+                        result.success(false)
+                    } else {
+                        val prefs = getSharedPreferences("safesignal_call_shield", Context.MODE_PRIVATE)
+                        val updated = (prefs.getStringSet("custom_blacklist", emptySet()) ?: emptySet()).toMutableSet()
+                        updated.add(clean)
+                        prefs.edit().putStringSet("custom_blacklist", updated).apply()
+                        result.success(true)
+                    }
+                }
+                "removeBlockedNumber" -> {
+                    val raw = call.argument<String>("number") ?: ""
+                    val clean = raw.replace("[^0-9+]".toRegex(), "")
+                    val prefs = getSharedPreferences("safesignal_call_shield", Context.MODE_PRIVATE)
+                    val updated = (prefs.getStringSet("custom_blacklist", emptySet()) ?: emptySet()).toMutableSet()
+                    updated.remove(clean)
+                    updated.remove(raw)
+                    prefs.edit().putStringSet("custom_blacklist", updated).apply()
+                    result.success(true)
+                }
+                "addWhitelistedNumber" -> {
+                    val raw = call.argument<String>("number") ?: ""
+                    val clean = raw.replace("[^0-9+]".toRegex(), "")
+                    if (clean.length < 3) {
+                        result.success(false)
+                    } else {
+                        val prefs = getSharedPreferences("safesignal_call_shield", Context.MODE_PRIVATE)
+                        val updated = (prefs.getStringSet("custom_whitelist", emptySet()) ?: emptySet()).toMutableSet()
+                        updated.add(clean)
+                        prefs.edit().putStringSet("custom_whitelist", updated).apply()
+                        result.success(true)
+                    }
+                }
+                "removeWhitelistedNumber" -> {
+                    val raw = call.argument<String>("number") ?: ""
+                    val clean = raw.replace("[^0-9+]".toRegex(), "")
+                    val prefs = getSharedPreferences("safesignal_call_shield", Context.MODE_PRIVATE)
+                    val updated = (prefs.getStringSet("custom_whitelist", emptySet()) ?: emptySet()).toMutableSet()
+                    updated.remove(clean)
+                    updated.remove(raw)
+                    prefs.edit().putStringSet("custom_whitelist", updated).apply()
                     result.success(true)
                 }
                 else -> result.notImplemented()
@@ -987,15 +1097,30 @@ class MainActivity : FlutterFragmentActivity() {
             e.printStackTrace()
         }
 
-        // 2. High-risk non-system apps with SYSTEM_ALERT_WINDOW (Overlay capability)
+        // 2. High-risk non-system apps with GRANTED SYSTEM_ALERT_WINDOW (Overlay capability)
         try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
             val installedPackages = pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
             for (pkg in installedPackages) {
                 val pkgName = pkg.packageName
                 if (pkgName == packageName || isSystemPackage(pkgName)) continue
                 val appInfo = pkg.applicationInfo ?: continue
                 val permissions = pkg.requestedPermissions ?: continue
-                if (Manifest.permission.SYSTEM_ALERT_WINDOW in permissions) {
+                if (Manifest.permission.SYSTEM_ALERT_WINDOW !in permissions) continue
+
+                val isOverlayGranted = try {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        appOps?.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, appInfo.uid, pkgName)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        appOps?.checkOpNoThrow(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, appInfo.uid, pkgName)
+                    }
+                    mode == AppOpsManager.MODE_ALLOWED
+                } catch (_: Exception) {
+                    false
+                }
+
+                if (isOverlayGranted) {
                     val appLabel = try {
                         pm.getApplicationLabel(appInfo).toString()
                     } catch (e: Exception) { pkgName }
@@ -1003,7 +1128,7 @@ class MainActivity : FlutterFragmentActivity() {
                     overlayAbusers.add(mapOf(
                         "packageName" to pkgName,
                         "appName" to appLabel,
-                        "description" to "Floating Window Overlay — Can draw fake overlays over banking and UPI apps"
+                        "description" to "Active Overlay Permission Granted — Can draw floating phishing windows over banking and UPI apps"
                     ))
                 }
             }
@@ -1203,5 +1328,57 @@ class MainActivity : FlutterFragmentActivity() {
                 e2.printStackTrace()
             }
         }
+    }
+
+    private fun checkRootIndicators(): Boolean {
+        val suPaths = listOf(
+            "/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su",
+            "/data/local/su", "/data/local/bin/su", "/data/local/xbin/su",
+            "/system/sd/xbin/su", "/system/bin/failsafe/su"
+        )
+        if (suPaths.any { File(it).exists() }) return true
+
+        val rootPackages = listOf(
+            "com.topjohnwu.magisk",
+            "io.github.vvb2060.magisk",
+            "eu.chainfire.supersu",
+            "com.noshufou.android.su",
+            "com.koushikdutta.superuser",
+            "me.weishu.kernelsu"
+        )
+        for (pkg in rootPackages) {
+            try {
+                packageManager.getPackageInfo(pkg, 0)
+                return true
+            } catch (_: Exception) { }
+        }
+
+        if (Build.TAGS?.contains("test-keys") == true) return true
+
+        return try {
+            val process = Runtime.getRuntime().exec(arrayOf("which", "su"))
+            val reader = BufferedReader(InputStreamReader(process.inputStream))
+            val path = reader.readLine()
+            reader.close()
+            !path.isNullOrBlank()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isEmulatorDevice(): Boolean {
+        val fp = Build.FINGERPRINT.lowercase(Locale.US)
+        val model = Build.MODEL.lowercase(Locale.US)
+        val product = Build.PRODUCT.lowercase(Locale.US)
+        val hardware = Build.HARDWARE.lowercase(Locale.US)
+        return fp.startsWith("generic") ||
+            fp.contains("emulator") ||
+            model.contains("sdk_gphone") ||
+            model.contains("emulator") ||
+            model.contains("android sdk built for") ||
+            product.contains("sdk") ||
+            product.contains("vbox") ||
+            hardware.contains("goldfish") ||
+            hardware.contains("ranchu")
     }
 }

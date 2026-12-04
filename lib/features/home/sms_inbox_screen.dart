@@ -109,44 +109,47 @@ class _SmsInboxScreenState extends State<SmsInboxScreen>
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fg = isDark ? Colors.white : const Color(0xFF0D1117);
 
     return Scaffold(
       extendBodyBehindAppBar: true,
-      backgroundColor: const Color(0xFFE3F2FD),
+      backgroundColor: isDark
+          ? const Color(0xFF080C14)
+          : const Color(0xFFE3F2FD),
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         surfaceTintColor: Colors.transparent,
         leading: IconButton(
-          icon: const Icon(
+          icon: Icon(
             Icons.arrow_back_ios_new,
-            color: Color(0xFF0D1117),
+            color: fg,
             size: 22,
           ),
           onPressed: () => Navigator.pop(context),
         ),
-        title: const Text(
+        title: Text(
           'SMS Inbox',
           style: TextStyle(
             fontWeight: FontWeight.w900,
             fontSize: 22,
-            color: Color(0xFF0D1117),
+            color: fg,
             letterSpacing: -0.5,
           ),
         ),
         centerTitle: false,
         actions: [
           IconButton(
-            icon: const Icon(
+            icon: Icon(
               Icons.phonelink_lock_rounded,
-              color: Color(0xFF0D1117),
+              color: fg,
             ),
             onPressed: () => context.push('/otp-guard'),
             tooltip: 'SIM Hijack & USSD Tools',
           ),
           if (_allSms.isNotEmpty)
             IconButton(
-              icon: const Icon(Icons.delete_outline, color: Color(0xFF0D1117)),
+              icon: Icon(Icons.delete_outline, color: fg),
               onPressed: _clearAll,
               tooltip: 'Clear All',
             ),
@@ -154,9 +157,9 @@ class _SmsInboxScreenState extends State<SmsInboxScreen>
         ],
         bottom: TabBar(
           controller: _tabController,
-          labelColor: const Color(0xFF0D1117),
-          unselectedLabelColor: const Color(0xFF0D1117).withValues(alpha: 0.5),
-          indicatorColor: const Color(0xFF0D1117),
+          labelColor: fg,
+          unselectedLabelColor: fg.withValues(alpha: 0.5),
+          indicatorColor: fg,
           indicatorWeight: 2.5,
           labelStyle: const TextStyle(
             fontWeight: FontWeight.w800,
@@ -181,11 +184,21 @@ class _SmsInboxScreenState extends State<SmsInboxScreen>
         ),
       ),
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [Color(0xFFE3F2FD), Color(0xFFBBDEFB), Color(0xFF90CAF9)],
+            colors: isDark
+                ? const [
+                    Color(0xFF080C14),
+                    Color(0xFF0F172A),
+                    Color(0xFF111827),
+                  ]
+                : const [
+                    Color(0xFFE3F2FD),
+                    Color(0xFFBBDEFB),
+                    Color(0xFF90CAF9),
+                  ],
           ),
         ),
         child: SafeArea(

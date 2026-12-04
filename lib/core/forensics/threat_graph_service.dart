@@ -16,8 +16,10 @@
  *   UUIDv4 identifiers, typed Indicator patterns, and custom property namespaces.
  */
 
+import 'dart:async';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Entity types represented in the forensic threat graph
 enum ThreatNodeType {
@@ -175,13 +177,66 @@ class ThreatGraphService {
   factory ThreatGraphService() => _instance;
   ThreatGraphService._internal();
 
+  static const String _storageKey = 'safesignal_threat_graph_v1';
+
   final Map<String, ThreatNode> _nodes = {};
   final List<ThreatEdge> _edges = [];
   final List<EvidenceBlock> _evidenceChain = [];
+  bool _isLoaded = false;
 
   Map<String, ThreatNode> get nodes => Map.unmodifiable(_nodes);
   List<ThreatEdge> get edges => List.unmodifiable(_edges);
   List<EvidenceBlock> get evidenceChain => List.unmodifiable(_evidenceChain);
+
+  /// Loads previously persisted ThreatGraph nodes, edges, and SHA-256 chain
+  Future<void> loadFromStorage() async {
+    if (_isLoaded) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_storageKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw) as Map<String, dynamic>;
+        final rawNodes = decoded['nodes'] as List<dynamic>? ?? const [];
+        for (final item in rawNodes) {
+          if (item is Map<String, dynamic>) {
+            final node = ThreatNode.fromJson(item);
+            _nodes[node.id] = node;
+          }
+        }
+        final rawEdges = decoded['edges'] as List<dynamic>? ?? const [];
+        for (final item in rawEdges) {
+          if (item is Map<String, dynamic>) {
+            _edges.add(ThreatEdge.fromJson(item));
+          }
+        }
+        final rawChain = decoded['evidence_chain'] as List<dynamic>? ?? const [];
+        for (final item in rawChain) {
+          if (item is Map<String, dynamic>) {
+            _evidenceChain.add(EvidenceBlock.fromJson(item));
+          }
+        }
+      }
+      _isLoaded = true;
+    } catch (_) {
+      // Non-fatal in headless test environments
+    }
+  }
+
+  /// Persists the current ThreatGraph & tamper-evident chain to SharedPreferences
+  Future<void> saveToStorage() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final payload = jsonEncode({
+        'version': 1,
+        'nodes': _nodes.values.map((n) => n.toJson()).toList(),
+        'edges': _edges.map((e) => e.toJson()).toList(),
+        'evidence_chain': _evidenceChain.map((b) => b.toJson()).toList(),
+      });
+      await prefs.setString(_storageKey, payload);
+    } catch (_) {
+      // Fail gracefully in unit tests without platform bindings
+    }
+  }
 
   /// Add or update a node in the threat graph
   void addOrUpdateNode(ThreatNode node) {
@@ -205,6 +260,7 @@ class ThreatGraphService {
     } else {
       _nodes[node.id] = node;
     }
+    unawaited(saveToStorage());
   }
 
   /// Add a directed relationship between two existing nodes
@@ -226,6 +282,7 @@ class ThreatGraphService {
     );
     _edges.removeWhere((e) => e.id == edgeId);
     _edges.add(edge);
+    unawaited(saveToStorage());
   }
 
   /// Append a new immutable forensic artifact to the cryptographic evidence chain
@@ -258,6 +315,7 @@ class ThreatGraphService {
     );
 
     _evidenceChain.add(block);
+    unawaited(saveToStorage());
     return block;
   }
 
@@ -406,10 +464,20 @@ class ThreatGraphService {
     };
   }
 
-  /// Clears in-memory graph state (for unit testing or privacy wipe)
+  /// Clears in-memory graph state (use [wipeStorage] to clear persisted history too)
   void clear() {
     _nodes.clear();
     _edges.clear();
     _evidenceChain.clear();
+    _isLoaded = false;
+  }
+
+  /// Wipes both in-memory and persisted ThreatGraph storage
+  Future<void> wipeStorage() async {
+    clear();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_storageKey);
+    } catch (_) {}
   }
 }

@@ -1,0 +1,59 @@
+{
+  "version": "2026.11.1",
+  "updated_at": "2026-11-29T00:00:00Z",
+  "source": "SafeSignal Verified Offline Threat & Allowlist Registry",
+  "malicious_domains": [
+    {"indicator": "sbihomes.xyz", "category": "Banking Phishing", "severity": "CRITICAL", "confidence": 0.96},
+    {"indicator": "sbi-kyc-update.xyz", "category": "Banking Phishing", "severity": "CRITICAL", "confidence": 0.98},
+    {"indicator": "hdfc-kycverify.top", "category": "Banking Phishing", "severity": "CRITICAL", "confidence": 0.97},
+    {"indicator": "icici-rewardclaim.xyz", "category": "Banking Phishing", "severity": "HIGH", "confidence": 0.94},
+    {"indicator": "axis-panupdate.club", "category": "KYC Fraud", "severity": "CRITICAL", "confidence": 0.95},
+    {"indicator": "rtochallan-pay.com", "category": "APK Dropper Lure", "severity": "CRITICAL", "confidence": 0.97},
+    {"indicator": "vahan-echallan.xyz", "category": "APK Dropper Lure", "severity": "CRITICAL", "confidence": 0.96},
+    {"indicator": "parivahan-challan.top", "category": "APK Dropper Lure", "severity": "CRITICAL", "confidence": 0.96},
+    {"indicator": "pmkisan-yojana-apply.xyz", "category": "Gov Scheme APK", "severity": "CRITICAL", "confidence": 0.95},
+    {"indicator": "indiapost-track.top", "category": "Parcel Customs Scam", "severity": "HIGH", "confidence": 0.93},
+    {"indicator": "aadhaar-update-online.xyz", "category": "Identity Phishing", "severity": "CRITICAL", "confidence": 0.96},
+    {"indicator": "trai-tower-noc.xyz", "category": "Telecom Scam", "severity": "HIGH", "confidence": 0.92},
+    {"indicator": "fedex-customs-clearance.xyz", "category": "Digital Arrest / Customs", "severity": "CRITICAL", "confidence": 0.97},
+    {"indicator": "cbi-cybercell-notice.xyz", "category": "Digital Arrest Scam", "severity": "CRITICAL", "confidence": 0.98},
+    {"indicator": "paytm-kyc-help.tk", "category": "UPI Phishing", "severity": "CRITICAL", "confidence": 0.96},
+    {"indicator": "phonepe-cashback-claim.xyz", "category": "UPI Phishing", "severity": "CRITICAL", "confidence": 0.95}
+  ],
+  "malicious_packages": [
+    {"indicator": "com.teamviewer.quicksupport.market", "category": "Remote Access Risk (Screen Share)", "severity": "HIGH", "confidence": 0.85},
+    {"indicator": "com.anydesk.anydeskandroid", "category": "Remote Access Risk (Screen Share)", "severity": "HIGH", "confidence": 0.85},
+    {"indicator": "com.rustdesk.rustdesk", "category": "Remote Access Risk (Screen Share)", "severity": "HIGH", "confidence": 0.82},
+    {"indicator": "com.mobile.spy", "category": "Stalkerware (MVT Pattern)", "severity": "CRITICAL", "confidence": 0.99},
+    {"indicator": "com.cerberusapp.client", "category": "Surveillance / Anti-Theft Abuse Risk", "severity": "HIGH", "confidence": 0.88}
+  ],
+  "verified_upi_handles": [
+    "oksbi", "okhdfcbank", "okicici", "okaxis",
+    "ybl", "ibl", "axl",
+    "paytm", "ptyes", "ptaxis", "pthdfc", "ptsbi",
+    "icici", "sbi", "hdfcbank", "axisbank", "kotak",
+    "indus", "yesbank", "upi", "barodampay", "federal", "fbl",
+    "jio", "airtel", "apl", "rapl",
+    "waaxis", "wahdfcbank", "waicici", "wasbi",
+    "naviaxis", "superyes", "pingpay", "postbank", "freecharge"
+  ],
+  "verified_bfsi_headers": [
+    "SBIINB", "SBIPSG", "SBICRD", "SBIUPI",
+    "HDFCBK", "HDFCCC", "HDFCUPI",
+    "ICICIB", "ICICIC", "ICICIU",
+    "AXISBK", "KOTAKB", "PNBSMS", "BOBSMS",
+    "PAYTMB", "PHONPE", "GOOGLP", "NPCIND",
+    "UIDAII", "I4CMHA", "TRAIIN", "IRCTCO", "INDPST"
+  ],
+  "trusted_vendor_signers": {
+    "com.sbi.lotusintouch": "State Bank of India (YONO)",
+    "com.sbi.SBIFreedomPlus": "State Bank of India (YONO Lite)",
+    "com.snapwork.hdfc": "HDFC Bank MobileBanking",
+    "com.csam.icici.bank.imobile": "ICICI iMobile Pay",
+    "com.axis.mobile": "Axis Mobile",
+    "com.phonepe.app": "PhonePe",
+    "com.google.android.apps.nbu.paisa.user": "Google Pay (Tez)",
+    "net.one97.paytm": "Paytm",
+    "in.org.npci.upiapp": "BHIM UPI (NPCI)"
+  }
+}

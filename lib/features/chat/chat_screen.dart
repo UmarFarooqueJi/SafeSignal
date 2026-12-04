@@ -9,12 +9,16 @@ import 'package:dio/dio.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import '../../data/models/verdict_model.dart';
 import '../../core/theme/app_theme.dart';
-import '../../core/constants.dart';
 import '../settings/settings_screen.dart';
 import '../../core/services/pdf_report_service.dart';
 import '../../core/services/url_intelligence_engine.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import '../../core/services/upi_intent_guard_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../../core/agent/agentic_investigator.dart';
+import '../../core/inference/on_device_inference_engine.dart';
+import '../../core/services/crowd_intel_service.dart';
+import '../../core/services/api_config_service.dart';
 
 // Chat message model
 class ChatMessage {
@@ -99,10 +103,8 @@ class ChatNotifier extends Notifier<List<ChatMessage>> {
         }
       }
 
-      final hasCloudKey =
-          !AppConstants.isAirGappedMode &&
-          (AppConstants.openRouterApiKey.isNotEmpty ||
-              AppConstants.deepSeekApiKey.isNotEmpty);
+      await ApiConfigService().init();
+      final hasCloudKey = ApiConfigService().isHybridAiActiveSync;
 
       if (hasCloudKey) {
         String promptText = text;
@@ -174,6 +176,25 @@ User Note / Query: ${text.isEmpty || text == '[Screenshot Analysis Request]' ? '
         verdict = await _analyzeText(text, language);
       }
     }
+
+    // Save every analysis to persistent history so HistoryScreen reflects AI Chat audits
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final history = List<String>.from(
+        prefs.getStringList('chat_analysis_history') ?? const [],
+      );
+      final record = jsonEncode({
+        'text': image != null && text == '[Screenshot Analysis Request]'
+            ? '[Screenshot] ${ocrText?.trim().isNotEmpty == true ? ocrText!.trim().split('\n').first : 'Image audit'}'
+            : text,
+        'verdict': verdict.verdict,
+        'confidence': verdict.confidence,
+        'time': DateTime.now().toIso8601String(),
+      });
+      history.insert(0, record);
+      if (history.length > 100) history.removeRange(100, history.length);
+      await prefs.setStringList('chat_analysis_history', history);
+    } catch (_) {}
 
     state = state.where((m) => !m.isLoading).toList();
     if (verdict.verdict == 'INFO') {
@@ -503,26 +524,16 @@ User Note / Query: ${text.isEmpty || text == '[Screenshot Analysis Request]' ? '
     String? ocrText,
   }) async {
     final dio = Dio();
-    final apiKey = AppConstants.openRouterApiKey.isNotEmpty
-        ? AppConstants.openRouterApiKey
-        : AppConstants.deepSeekApiKey;
-    final endpoint = AppConstants.openRouterApiKey.isNotEmpty
-        ? 'https://openrouter.ai/api/v1/chat/completions'
-        : (AppConstants.deepSeekApiKey.isNotEmpty
-              ? 'https://api.deepseek.com/v1/chat/completions'
-              : 'https://openrouter.ai/api/v1/chat/completions');
-    final model = AppConstants.openRouterApiKey.isNotEmpty
-        ? 'anthropic/claude-3-haiku'
-        : (AppConstants.deepSeekApiKey.isNotEmpty
-              ? 'deepseek-chat'
-              : 'anthropic/claude-3-haiku');
+    final cfg = ApiConfigService();
+    await cfg.init();
 
-    dio.options.headers = {
-      'Authorization': 'Bearer $apiKey',
-      'Content-Type': 'application/json',
-      if (AppConstants.openRouterApiKey.isNotEmpty)
-        'HTTP-Referer': 'https://github.com/UmarFarooqueJi/SafeSignal',
-    };
+    final geminiKey = cfg.getKeySync(ApiProviderIds.gemini);
+    final openRouterKey = cfg.getKeySync(ApiProviderIds.openRouter);
+    final deepSeekKey = cfg.getKeySync(ApiProviderIds.deepSeek);
+    final grokKey = cfg.getKeySync(ApiProviderIds.grok);
+    final cfAccount = cfg.getKeySync(ApiProviderIds.cloudflareAccount);
+    final cfToken = cfg.getKeySync(ApiProviderIds.cloudflareToken);
+
     dio.options.connectTimeout = const Duration(seconds: 25);
     dio.options.receiveTimeout = const Duration(seconds: 25);
 
@@ -577,20 +588,94 @@ CRITICAL CONVERSATIONAL INSTRUCTIONS:
 
     messages.add({'role': 'user', 'content': text});
 
-    final hasCustomKey =
-        (AppConstants.openRouterApiKey.isNotEmpty &&
-            !AppConstants.openRouterApiKey.contains('your-')) ||
-        (AppConstants.deepSeekApiKey.isNotEmpty &&
-            !AppConstants.deepSeekApiKey.contains('your-'));
-
-    if (hasCustomKey) {
+    // 1. Gemini 2.0 Flash if configured
+    if (geminiKey.isNotEmpty && !geminiKey.contains('your-')) {
       try {
-        final payload = {
-          'model': model,
-          'messages': messages,
-          if (isScamCheck) 'response_format': {'type': 'json_object'},
-        };
-        final response = await dio.post(endpoint, data: payload);
+        final historyContext = history
+            .where((h) => h.text.trim().isNotEmpty && !h.text.trim().startsWith('{'))
+            .map((h) => '${h.isUser ? "User" : "Assistant"}: ${h.text.trim()}')
+            .join('\n');
+        final fullPrompt = historyContext.isEmpty ? text : '$historyContext\nUser: $text';
+        final gmResp = await dio.post(
+          'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
+          queryParameters: {'key': geminiKey},
+          options: Options(headers: {'Content-Type': 'application/json'}),
+          data: {
+            'system_instruction': {
+              'parts': [
+                {'text': systemPrompt},
+              ],
+            },
+            'contents': [
+              {
+                'parts': [
+                  {'text': fullPrompt},
+                ],
+              },
+            ],
+            'generationConfig': {
+              'temperature': isScamCheck ? 0.1 : 0.4,
+              if (isScamCheck) 'responseMimeType': 'application/json',
+            },
+          },
+        );
+        if (gmResp.statusCode == 200) {
+          final content =
+              gmResp.data['candidates'][0]['content']['parts'][0]['text']
+                  as String;
+          if (content.trim().isNotEmpty) {
+            return _parseAiResponse(content, text, language);
+          }
+        }
+      } catch (e) {
+        debugPrint('[ChatAI] Gemini call failed: $e, trying OpenAI-compatible tiers');
+      }
+    }
+
+    // 2. OpenRouter / DeepSeek / Grok
+    final List<({String endpoint, String key, String model, bool isOpenRouter})> tiers = [
+      if (openRouterKey.isNotEmpty && !openRouterKey.contains('your-'))
+        (
+          endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+          key: openRouterKey,
+          model: 'anthropic/claude-3-haiku',
+          isOpenRouter: true,
+        ),
+      if (deepSeekKey.isNotEmpty && !deepSeekKey.contains('your-'))
+        (
+          endpoint: 'https://api.deepseek.com/v1/chat/completions',
+          key: deepSeekKey,
+          model: 'deepseek-chat',
+          isOpenRouter: false,
+        ),
+      if (grokKey.isNotEmpty && !grokKey.contains('your-'))
+        (
+          endpoint: 'https://api.x.ai/v1/chat/completions',
+          key: grokKey,
+          model: 'grok-3-mini',
+          isOpenRouter: false,
+        ),
+    ];
+
+    for (final tier in tiers) {
+      try {
+        final response = await dio.post(
+          tier.endpoint,
+          options: Options(
+            headers: {
+              'Authorization': 'Bearer ${tier.key}',
+              'Content-Type': 'application/json',
+              if (tier.isOpenRouter)
+                'HTTP-Referer': 'https://github.com/UmarFarooqueJi/SafeSignal',
+            },
+          ),
+          data: {
+            'model': tier.model,
+            'messages': messages,
+            if (isScamCheck && !tier.endpoint.contains('x.ai'))
+              'response_format': {'type': 'json_object'},
+          },
+        );
         if (response.statusCode == 200) {
           final choices = response.data['choices'] as List;
           if (choices.isNotEmpty) {
@@ -599,42 +684,42 @@ CRITICAL CONVERSATIONAL INSTRUCTIONS:
           }
         }
       } catch (e) {
-        debugPrint(
-          '[ChatAI] Custom API call failed: $e, trying Cloudflare Workers AI',
-        );
+        debugPrint('[ChatAI] ${tier.model} failed: $e');
       }
     }
 
-    // 2. High-Speed Cloudflare Workers AI Tier (Llama 3.1 8B Instruct)
-    try {
-      final cfAccount = AppConstants.cloudflareAccountId;
-      final cfToken = AppConstants.cloudflareAiToken;
-      const cfModel = '@cf/meta/llama-3.1-8b-instruct';
+    // 3. Cloudflare Workers AI Tier (if configured)
+    if (cfAccount.isNotEmpty &&
+        cfToken.isNotEmpty &&
+        !cfAccount.contains('your-') &&
+        !cfToken.contains('your-')) {
+      try {
+        const cfModel = '@cf/meta/llama-3.1-8b-instruct';
+        final cfResponse = await dio.post(
+          'https://api.cloudflare.com/client/v4/accounts/$cfAccount/ai/run/$cfModel',
+          options: Options(
+            headers: {
+              'Authorization': 'Bearer $cfToken',
+              'Content-Type': 'application/json',
+            },
+            connectTimeout: const Duration(seconds: 18),
+            receiveTimeout: const Duration(seconds: 22),
+          ),
+          data: {'messages': messages},
+        );
 
-      final cfResponse = await dio.post(
-        'https://api.cloudflare.com/client/v4/accounts/$cfAccount/ai/run/$cfModel',
-        options: Options(
-          headers: {
-            'Authorization': 'Bearer $cfToken',
-            'Content-Type': 'application/json',
-          },
-          connectTimeout: const Duration(seconds: 18),
-          receiveTimeout: const Duration(seconds: 22),
-        ),
-        data: {'messages': messages},
-      );
-
-      if (cfResponse.statusCode == 200 && cfResponse.data != null) {
-        final res = cfResponse.data['result'];
-        if (res != null && res['response'] != null) {
-          final raw = res['response'].toString().trim();
-          if (raw.isNotEmpty) {
-            return _parseAiResponse(raw, text, language);
+        if (cfResponse.statusCode == 200 && cfResponse.data != null) {
+          final res = cfResponse.data['result'];
+          if (res != null && res['response'] != null) {
+            final raw = res['response'].toString().trim();
+            if (raw.isNotEmpty) {
+              return _parseAiResponse(raw, text, language);
+            }
           }
         }
+      } catch (e) {
+        debugPrint('[ChatAI] Cloudflare Workers AI failed: $e');
       }
-    } catch (e) {
-      debugPrint('[ChatAI] Cloudflare Workers AI failed: $e');
     }
 
     // Zero-Cloud / Safe Offline Fallback: Never send user chat text to unauthenticated public proxies
@@ -2083,7 +2168,52 @@ CRITICAL CONVERSATIONAL INSTRUCTIONS:
       );
     }
 
-    // 26. Score-based Scam Analysis for Pasted SMS
+    // 26. Educational Question vs. Forensic Threat Investigation
+    final hasSuspiciousPayload =
+        lower.contains('http://') ||
+        lower.contains('https://') ||
+        lower.contains('.apk') ||
+        lower.contains('upi://') ||
+        RegExp(r'\b(rs\.?|inr|₹)\s?\d+').hasMatch(lower) ||
+        RegExp(r'\b\d{4,6}\b.*otp|otp.*\b\d{4,6}\b').hasMatch(lower);
+
+    final isEducationalQuestion =
+        !hasSuspiciousPayload &&
+        (lower.endsWith('?') ||
+            lower.contains('kya hai') ||
+            lower.contains('kya hota') ||
+            lower.contains('what is') ||
+            lower.contains('kaise ') ||
+            lower.contains('how to') ||
+            lower.contains('explain') ||
+            lower.contains('meaning') ||
+            lower.contains('bachav') ||
+            lower.contains('protect') ||
+            lower.contains('tell me') ||
+            lower.contains('batao') ||
+            lower == 'digital_arrest_scam' ||
+            lower.startsWith('digital arrest'));
+
+    if (isEducationalQuestion) {
+      return _synthesizeDynamicCyberGuidance(
+        text.replaceAll('_', ' '),
+        language,
+      );
+    }
+
+    // 26b. Real Multi-Engine Forensic Investigation (Agentic + ML Classifier + CrowdIntel)
+    await CrowdIntelService().init();
+    final investigator = AgenticInvestigator();
+    final investigation = await investigator.investigate(rawInput: text);
+    final mlResult = await OnDeviceInferenceEngine().infer(
+      prompt: text,
+      systemPrompt: 'Analyze message for cyber fraud and phishing',
+      taskType: 'sms',
+    );
+    final mlJson = mlResult.structuredJson ?? const {};
+    final mlVerdict = (mlJson['verdict'] ?? '').toString();
+    final mlProb = ((mlJson['mlProbability'] as num?)?.toDouble() ?? 0.0);
+
     final scamKeywords = [
       'arrest',
       'cbi',
@@ -2144,42 +2274,62 @@ CRITICAL CONVERSATIONAL INSTRUCTIONS:
     final safeScore = safeKeywords.where((k) => lower.contains(k)).length;
     final isOtp = otpKeywords.any((k) => lower.contains(k));
 
-    if (scamScore >= 2) {
+    final isConfirmedMalicious =
+        investigation.verdict == 'CRITICAL' ||
+        mlVerdict == 'SCAM' ||
+        scamScore >= 2;
+    final isSuspiciousSignal =
+        !isConfirmedMalicious &&
+        (investigation.verdict == 'HIGH' ||
+            mlVerdict == 'CAUTION' ||
+            mlProb >= 0.65 ||
+            (scamScore == 1 && safeScore == 0));
+
+    if (isConfirmedMalicious) {
+      final reasons = <String>[
+        ...investigation.primaryFindings,
+        if (mlProb >= 0.5)
+          'ML Risk Signal: ${(mlProb * 100).toStringAsFixed(0)}% fraud probability',
+      ];
+      if (reasons.isEmpty) {
+        reasons.addAll(
+          isHindi
+              ? [
+                  'Is message mein $scamScore+ high-risk scam indicators mile hain.',
+                  'Official agencies aur banks kabhi dhamki ya urgent payment links nahi bhejte.',
+                ]
+              : [
+                  'Detected $scamScore+ high-risk fraud indicators via on-device forensic engines.',
+                  'Legitimate agencies and banks never demand urgent transfers or unverified installs.',
+                ],
+        );
+      }
+
       return VerdictModel(
         checkId: 'local_${DateTime.now().millisecondsSinceEpoch}',
         verdict: 'SCAM',
-        confidence: 0.90,
+        confidence: (investigation.confidence / 100.0).clamp(0.85, 0.99),
         scamType: isHindi
-            ? 'Suspicious SMS Pattern'
-            : 'Suspicious Message Pattern',
-        escalated: false,
-        why: isHindi
-            ? [
-                'Is message mein $scamScore se zyada suspicious scam keywords mile hain.',
-                'Fraudsters aisa language use karte hain — darr dikha kar, laalach de kar ya urgency create karke.',
-                'Official agencies aur banks kabhi is tarah threatening ya urgent message nahi bhejte.',
-              ]
-            : [
-                'This message contains $scamScore+ suspicious scam keywords.',
-                'Fraudsters use this language to induce fear, greed, or false urgency.',
-                'Legitimate enforcement agencies and banks never send threatening links or payment demands.',
-              ],
-        whatToDo: isHindi
-            ? [
-                'Koi bhi link par click mat karo',
-                'Kisi ko bhi OTP, PIN ya paise transfer mat karo',
-                'National Cybercrime Helpline: 1930 par turant call karein',
-                'cybercrime.gov.in par report karein',
-              ]
-            : [
-                'Do not click any link in this message',
-                'Never share OTP, PIN, or transfer money',
-                'Report immediately to National Cybercrime Helpline: 1930',
-                'File a complaint at cybercrime.gov.in',
-              ],
+            ? 'Forensic Scam Alert (${investigation.verdict})'
+            : 'Forensic Threat Alert (${investigation.verdict})',
+        escalated: true,
+        why: reasons.take(5).toList(),
+        whatToDo: investigation.recommendedActions.isNotEmpty
+            ? investigation.recommendedActions
+            : (isHindi
+                  ? [
+                      'Koi bhi link par click mat karein',
+                      'Kisi ko bhi OTP, PIN ya paise transfer mat karein',
+                      'National Cybercrime Helpline: 1930 par turant call karein',
+                    ]
+                  : [
+                      'Do not click any link or download any APK',
+                      'Never share OTP, UPI PIN, or transfer funds',
+                      'Report immediately to 1930 / cybercrime.gov.in',
+                    ]),
         trendNote: isHindi
-            ? 'Ye pattern common Indian cyber fraud hai.'
-            : 'Common Indian cybercrime tactic.',
+            ? 'Verified via Agentic Investigator + On-Device Classifier.'
+            : 'Analyzed via Agentic Investigator + On-Device Classifier.',
         language: language,
         disclaimer: isHindi
             ? 'SafeSignal ek on-device AI assistant hai. Zaruri maamlon mein 1930 pe call karein.'
@@ -2189,31 +2339,32 @@ CRITICAL CONVERSATIONAL INSTRUCTIONS:
       );
     }
 
-    if (scamScore == 1 && safeScore == 0) {
+    if (isSuspiciousSignal) {
+      final reasons = <String>[
+        ...investigation.primaryFindings,
+        if (reasonsFallbackNeeded(investigation.primaryFindings))
+          (isHindi
+              ? 'Is message mein suspicious ya unverified sanket mile hain (ML Score: ${(mlProb * 100).toStringAsFixed(0)}%).'
+              : 'Potential warning indicators detected (ML Score: ${(mlProb * 100).toStringAsFixed(0)}%).'),
+      ];
       return VerdictModel(
         checkId: 'local_caution_${DateTime.now().millisecondsSinceEpoch}',
         verdict: 'UNCERTAIN',
-        confidence: 0.65,
-        scamType: isHindi ? 'Unverified Message' : 'Unverified Communication',
+        confidence: mlProb.clamp(0.60, 0.84),
+        scamType: isHindi ? 'Suspicious / Unverified' : 'Unverified Communication',
         escalated: false,
-        why: isHindi
-            ? [
-                'Is message mein kuch suspicious ya unverified sanket hain.',
-                'Bina official verification ke kisi bhi anjaan link ya request par vishwas na karein.',
-              ]
-            : [
-                'This message contains potential warning indicators.',
-                'Always verify sender identity through official channels before acting.',
-              ],
-        whatToDo: isHindi
-            ? [
-                'Kisi bhi anjaan vyakti se OTP ya PIN share na karein',
-                'Doubt hone par 1930 Cyber Helpline par call karein',
-              ]
-            : [
-                'Never share OTP, passwords, or personal credentials',
-                'Call 1930 Cyber Helpline if suspicious',
-              ],
+        why: reasons,
+        whatToDo: investigation.recommendedActions.isNotEmpty
+            ? investigation.recommendedActions
+            : (isHindi
+                  ? [
+                      'Kisi bhi anjaan vyakti se OTP ya PIN share na karein',
+                      'Doubt hone par 1930 Cyber Helpline par call karein',
+                    ]
+                  : [
+                      'Never share OTP, passwords, or personal credentials',
+                      'Call 1930 Cyber Helpline if suspicious',
+                    ]),
         trendNote: null,
         language: language,
         disclaimer: isHindi
@@ -4153,11 +4304,12 @@ CRITICAL CONVERSATIONAL INSTRUCTIONS:
     );
   }
 
-  void clear() {
-    // Keep welcome message matching current language
-    state = [ChatNotifier.welcomeMsg('hi')];
+  void clear({String language = 'hi'}) {
+    state = [ChatNotifier.welcomeMsg(language)];
   }
 }
+
+bool reasonsFallbackNeeded(List<String> findings) => findings.isEmpty;
 
 final chatProvider = NotifierProvider<ChatNotifier, List<ChatMessage>>(
   ChatNotifier.new,
@@ -4177,6 +4329,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   File? _selectedImage;
   bool _isAnalyzing = false;
 
+  int _lastMessageCount = 0;
+
   void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients) {
@@ -4189,15 +4343,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     });
   }
 
-  Future<void> _send() async {
-    final text = _controller.text.trim();
+  Future<void> _send([String? overrideText]) async {
+    final text = (overrideText ?? _controller.text).trim();
     if (text.isEmpty && _selectedImage == null) return;
     if (_isAnalyzing) return;
 
     final language = ref.read(settingsProvider).language;
 
     setState(() => _isAnalyzing = true);
-    _controller.clear();
+    if (overrideText == null) _controller.clear();
     final img = _selectedImage;
     setState(() => _selectedImage = null);
 
@@ -4209,7 +4363,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           language: language,
         );
 
-    setState(() => _isAnalyzing = false);
+    if (mounted) setState(() => _isAnalyzing = false);
     _scrollToBottom();
   }
 
@@ -4226,19 +4380,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final lang = ref.watch(settingsProvider).language;
 
-    if (messages.isNotEmpty) _scrollToBottom();
+    if (messages.length != _lastMessageCount) {
+      _lastMessageCount = messages.length;
+      _scrollToBottom();
+    }
+
+    final titleColor = isDark ? Colors.white : const Color(0xFF0D1117);
+    final subColor = isDark ? Colors.white60 : Colors.black54;
 
     return Scaffold(
       extendBodyBehindAppBar: true,
-      backgroundColor: const Color(0xFFE3F2FD),
+      backgroundColor: isDark
+          ? const Color(0xFF080C14)
+          : const Color(0xFFE3F2FD),
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         surfaceTintColor: Colors.transparent,
         leading: IconButton(
-          icon: const Icon(
+          icon: Icon(
             Icons.arrow_back_ios_new,
-            color: Color(0xFF0D1117),
+            color: titleColor,
             size: 22,
           ),
           onPressed: () => Navigator.pop(context),
@@ -4251,58 +4413,72 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               height: 38,
             ),
             const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'AI Cyber Assistant',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w900,
-                    fontSize: 20,
-                    color: Color(0xFF0D1117),
-                    letterSpacing: -0.3,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'AI Cyber Assistant',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w900,
+                      fontSize: 19,
+                      color: titleColor,
+                      letterSpacing: -0.3,
+                    ),
+                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
-                Row(
-                  children: [
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFF4CAF50),
-                        shape: BoxShape.circle,
+                  Row(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: const BoxDecoration(
+                          color: Color(0xFF4CAF50),
+                          shape: BoxShape.circle,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 4),
-                    const Text(
-                      'Live Protection Active',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: Colors.black54,
-                        fontWeight: FontWeight.w600,
+                      const SizedBox(width: 4),
+                      Text(
+                        'On-Device Hybrid Copilot',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: subColor,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-              ],
+                    ],
+                  ),
+                ],
+              ),
             ),
           ],
         ),
         actions: [
           IconButton(
-            onPressed: () => ref.read(chatProvider.notifier).clear(),
-            icon: const Icon(Icons.refresh, color: Color(0xFF0D1117)),
+            onPressed: () =>
+                ref.read(chatProvider.notifier).clear(language: lang),
+            icon: Icon(Icons.refresh, color: titleColor),
             tooltip: 'Clear chat',
           ),
           const SizedBox(width: 8),
         ],
       ),
       body: Container(
-        decoration: const BoxDecoration(
+        decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: [Color(0xFFE3F2FD), Color(0xFFBBDEFB), Color(0xFF90CAF9)],
+            colors: isDark
+                ? const [
+                    Color(0xFF080C14),
+                    Color(0xFF0F172A),
+                    Color(0xFF111827),
+                  ]
+                : const [
+                    Color(0xFFE3F2FD),
+                    Color(0xFFBBDEFB),
+                    Color(0xFF90CAF9),
+                  ],
           ),
         ),
         child: SafeArea(
@@ -4329,6 +4505,50 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   },
                 ),
               ),
+              if (messages.length <= 1 && !_isAnalyzing)
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: Row(
+                    children: [
+                      for (final q in (lang == 'hi'
+                          ? const [
+                              'Digital Arrest kya hai?',
+                              'Phone hack check kaise karein?',
+                              '*401* Fraud kya hai?',
+                              '1930 complaint kaise karein?',
+                            ]
+                          : const [
+                              'What is Digital Arrest scam?',
+                              'How to check phone spyware?',
+                              'Explain *401* WhatsApp hijack',
+                              'How to report cyber fraud 1930?',
+                            ]))
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: ActionChip(
+                            label: Text(
+                              q,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: isDark
+                                    ? Colors.white
+                                    : const Color(0xFF1E3A8A),
+                              ),
+                            ),
+                            backgroundColor: isDark
+                                ? const Color(0xFF1E293B)
+                                : Colors.white.withValues(alpha: 0.9),
+                            side: BorderSide(
+                              color: AppTheme.primary.withValues(alpha: 0.35),
+                            ),
+                            onPressed: () => _send(q),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
 
               if (_selectedImage != null)
                 Container(
@@ -4423,6 +4643,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         maxLines: 4,
                         minLines: 1,
                         enabled: !_isAnalyzing,
+                        keyboardType: TextInputType.text,
                         style: TextStyle(
                           fontSize: 15,
                           color: isDark ? Colors.white : AppTheme.darkSurface,
